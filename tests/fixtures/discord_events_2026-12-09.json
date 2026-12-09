@@ -1,0 +1,143 @@
+{
+  "_source": "Hand-copied from a screenshot of the CFMG Discord events list taken 2026-12-09 (America/New_York). Every event was created by a person, not the bot (creator_id is a placeholder; bot_user_id differs). IDs are synthetic. End times were not visible, so each is start + 1h. Descriptions hold only the price line shown. Locations are given only where the screenshot showed one. The Input Output series moves Feb 3 and Mar 3 to 6:00 PM; those are guild_scheduled_event_exceptions keyed by the snowflake of the original start, as Discord returns them.",
+  "bot_user_id": "900",
+  "events": [
+    {
+      "id": "1566421800714240001",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Lino Cut Printing of Fabric",
+      "description": "$10 for Members / $30 for Non-Members",
+      "scheduled_start_time": "2026-12-10T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-10T01:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {
+        "location": "808 S 17th Street, Wilmington, NC 28401"
+      },
+      "recurrence_rule": null
+    },
+    {
+      "id": "1566422052372480002",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Open House",
+      "description": "Free and Open to the Public",
+      "scheduled_start_time": "2026-12-10T23:00:00+00:00",
+      "scheduled_end_time": "2026-12-11T00:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {
+        "location": "808 S 17th St, Wilmington, NC 28401"
+      },
+      "recurrence_rule": {
+        "start": "2026-12-10T23:00:00+00:00",
+        "end": null,
+        "frequency": 1,
+        "interval": 1,
+        "by_weekday": null,
+        "by_month": null,
+        "by_month_day": null,
+        "by_year_day": null,
+        "count": null,
+        "by_n_weekday": [
+          {
+            "n": 2,
+            "day": 3
+          }
+        ]
+      },
+      "guild_scheduled_event_exceptions": []
+    },
+    {
+      "id": "1566422304030720003",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Using the Fiber Laser & Vinyl Cutter",
+      "description": "Free for Members / $15 for Non-Members",
+      "scheduled_start_time": "2026-12-16T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-16T01:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {},
+      "recurrence_rule": null
+    },
+    {
+      "id": "1566422555688960004",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Silversmith Workshop - Intro to Simple Bands",
+      "description": "$40 for Members / $60 for Non-Members",
+      "scheduled_start_time": "2026-12-17T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-17T01:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {},
+      "recurrence_rule": null
+    },
+    {
+      "id": "1566422807347200005",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Wilmington Input Output Meetup Group",
+      "description": "",
+      "scheduled_start_time": "2027-01-07T00:00:00+00:00",
+      "scheduled_end_time": "2027-01-07T01:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {},
+      "recurrence_rule": {
+        "start": "2027-01-07T00:00:00+00:00",
+        "end": null,
+        "frequency": 1,
+        "interval": 1,
+        "by_weekday": null,
+        "by_month": null,
+        "by_month_day": null,
+        "by_year_day": null,
+        "count": null,
+        "by_n_weekday": [
+          {
+            "n": 1,
+            "day": 2
+          }
+        ]
+      },
+      "guild_scheduled_event_exceptions": [
+        {
+          "event_id": "1566422807347200005",
+          "event_exception_id": "1600667202355200000",
+          "is_canceled": false,
+          "scheduled_start_time": "2027-02-03T23:00:00+00:00",
+          "scheduled_end_time": "2027-02-04T00:00:00+00:00"
+        },
+        {
+          "event_id": "1566422807347200005",
+          "event_exception_id": "1610814062592000000",
+          "is_canceled": false,
+          "scheduled_start_time": "2027-03-03T23:00:00+00:00",
+          "scheduled_end_time": "2027-03-04T00:00:00+00:00"
+        }
+      ]
+    },
+    {
+      "id": "1566423059005440006",
+      "guild_id": "100000000000000001",
+      "creator_id": "100000000000000555",
+      "name": "Science Fiction Book Club - Neuromancer by William Gibson",
+      "description": "Free and Open to the Public",
+      "scheduled_start_time": "2027-01-13T00:00:00+00:00",
+      "scheduled_end_time": "2027-01-13T01:00:00+00:00",
+      "privacy_level": 2,
+      "status": 1,
+      "entity_type": 3,
+      "entity_metadata": {},
+      "recurrence_rule": null
+    }
+  ]
+}

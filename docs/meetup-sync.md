@@ -9,17 +9,34 @@
    - the name, cut to 100 characters;
    - the description, cut to 1000 characters, with Meetup's repeated group name removed, followed by the event URL and a final marker line, `Meetup sync ID: <iCal UID>`. The marker is never truncated;
    - the location (100 characters). The current feed has no `LOCATION`, so this falls back to `meetup_default_location` and then to the Meetup event URL.
-3. **Match.** The iCal `UID` is the key. Existing Discord events are matched first through the SQLite map at `/data/meetup_events.sqlite3` (`guild_id, uid → discord_event_id`) and then through the marker line. An event counts as the sync's own only if **the bot created it**. Events from other creators are never changed, even when they carry a marker.
-4. **Plan.**
+3. **Match the bot's events.** The iCal `UID` is the key. Existing Discord events are matched first through the SQLite map at `/data/meetup_events.sqlite3` (`guild_id, uid → discord_event_id`) and then through the marker line. An event counts as the sync's own only if **the bot created it**. Events from other creators are never changed, even when they carry a marker.
+4. **Match events people made by hand.** CFMG already posts events to Discord by hand. Before planning a CREATE, the sync compares the Meetup event with every scheduled or live Discord event the bot did not create:
+   - A hand-made event that carries this event's marker is a match wherever it is.
+   - Otherwise both **time** and **title** must fit. Time fits when the Discord start is on the same local date and within `MATCH_WINDOW` (60 minutes). Title similarity folds case, punctuation, spacing and `&`/`and`, drops stop words, and averages *containment* (shared words ÷ the shorter title) with *overlap* (shared ÷ all words). "Using the Fiber Laser" vs "Using the Fiber Laser & Vinyl Cutter" scores 0.80.
+   - Score ≥ `MATCH_SCORE` (0.75) with a time fit → **MATCHED**: shown with the confidence, the reason and any differences in time, title or price line. The Discord event is never edited or cancelled.
+   - **REVIEW** instead of CREATE when two strong candidates are within `AMBIGUITY_MARGIN` (0.10) of each other, the best score is between `REVIEW_SCORE` (0.40) and 0.75, a strong title starts outside the window but within `NEAR_MISS_WINDOW` (24 hours), or the Discord event already matched another Meetup event.
+   - Recurring Discord events (`recurrence_rule`) are expanded into dates (daily, weekly, monthly by nth weekday or day, yearly) at the same local wall-clock time, so each Meetup date matches its own occurrence. Moved or cancelled dates come from `guild_scheduled_event_exceptions`, keyed by the snowflake of the original start. Discord does not document that field publicly; it is what the API returns today.
+5. **Plan.**
 
 | Action | When |
 | --- | --- |
 | CREATE | A future feed event has no matching bot event. |
 | UPDATE | A bot event differs in name, description, start, end or location. The plan lists each field diff. |
 | CANCEL | A future, still-scheduled bot event is gone from the feed or marked `STATUS:CANCELLED` on Meetup. CANCEL also covers a duplicate bot event for the same UID (the oldest is kept). |
-| SKIP | Past or already started events, events a moderator cancelled in Discord, events up to date, other creators' events with a marker, unreadable entries and `RRULE` series. Meetup expands repeats into separate events, so the sync does not expand `RRULE` itself. |
+| MATCHED | A hand-made Discord event already covers the Meetup event. Nothing is done to it. |
+| REVIEW | A hand-made Discord event might cover it. Nothing is created until a person decides. |
+| SKIP | Past or already started events, events a moderator cancelled in Discord, events up to date, other creators' events with a marker for an event not in the feed, unreadable entries and `RRULE` series. Meetup expands repeats into separate events, so the sync does not expand `RRULE` itself. |
 
-Past bot events that drop out of the feed are left alone. Discord events without a marker (board meetings and so on) are not part of the sync and do not appear in the plan.
+Past bot events that drop out of the feed are left alone. Hand-made Discord events that match nothing (board meetings and so on) are not part of the plan; they appear in the gap report.
+
+## Gap report
+
+After the plan, the dry run prints a gap report:
+
+- **On Meetup, missing from Discord**: the CREATEs (and, separately, the REVIEWs).
+- **In Discord, missing from Meetup**: future hand-made events, up to the end of the last day the feed covers. Meetup's feed lists only about the next 10 events, so later Discord events are listed as **beyond feed horizon** instead of missing, and each recurring series shows its next date past the report.
+- **Matched**: each pair with its differences (time, title, price line).
+- **Side by side**: one row per event with its time in each list (Meetup / Discord, plus Facebook with `--facebook`), `MISSING`, or `(beyond)` past the end of that list. Rows note differing titles and flag differing times as **check with the organizer**, collected again at the end.
 
 ## Configuration
 
@@ -45,16 +62,22 @@ python -m meetup_events --dry-run                       # live feed, no existing
 python -m meetup_events --dry-run \
     --existing ../../tests/fixtures/meetup/discord_events.json   # simulate existing events
 python -m meetup_events --dry-run --ics feed.ics --now 2026-12-09T13:40:00Z
+python -m meetup_events --dry-run \
+    --existing ../../tests/fixtures/discord_events_2026-12-09.json \
+    --facebook ../../tests/fixtures/facebook_events_2026-12-09.json   # CFMG's real Discord and Facebook lists
 ```
+
+`tests/fixtures/discord_events_2026-12-09.json` is CFMG's Discord events list on 2026-12-09, copied by hand from a screenshot: all made by people, with the monthly Open House and Input Output series (the latter with Feb 3 and Mar 3 moved to 6:00 PM). IDs are synthetic and end times are assumed to be an hour. `tests/fixtures/facebook_events_2026-12-09.json` is the Facebook page's upcoming events from the same day. Facebook has no API for this, so that list stays manual: `{"timezone": "America/New_York", "events": [{"name", "start", "end"?, "location"?, "note"?}]}`, with times local to `timezone` unless they carry an offset.
 
 Other flags:
 
 - `--options /data/options.json` reads the `meetup_*` settings from the app options.
 - `--map-db /data/meetup_events.sqlite3 --guild-id …` opens the UID map read-only.
 - `--bot-user-id` overrides the bot ID set in the fixture.
-- `--timezone` changes the display time zone, which defaults to `America/New_York`.
+- `--timezone` sets the time zone for display and for the same-day matching rule (default `America/New_York`).
+- `--facebook` adds the Facebook column to the gap report.
 
-The fixture is Discord API JSON for guild scheduled events. It can be a bare list or `{"bot_user_id": "…", "events": [...]}`. The output lists each CREATE, UPDATE (with field diffs), CANCEL and SKIP (with a reason), followed by a summary line.
+The fixture is Discord API JSON for guild scheduled events. It can be a bare list or `{"bot_user_id": "…", "events": [...]}`. The output lists each CREATE, UPDATE (with field diffs), CANCEL, MATCHED and REVIEW (with confidence and reason) and SKIP (with a reason), a summary line, and then the gap report.
 
 ## What going live needs
 
@@ -62,9 +85,9 @@ The fixture is Discord API JSON for guild scheduled events. It can be a bare lis
 - **A bot with Manage Events.** Discord calls the permission *Create Events* / *Manage Events* (`MANAGE_EVENTS`). The bot needs **Send Messages** in the announce channel if one is set. The current intents (`guilds`) are enough to list scheduled events.
 - **Wiring in `bot.py`.** Read `meetup_settings` in `OccupancyBot.__init__`. If the sync is enabled, initialize `MeetupEventMap` in `setup_hook` and start a loop like `poll_home_assistant`. Each `meetup_sync_interval_minutes`, the loop should:
   1. fetch the feed with `fetch_feed`;
-  2. list `guild.fetch_scheduled_events()` and convert each event to a `DiscordEvent` (`creator_id`, `description`, start and end times, `location`, `status`);
+  2. list `guild.fetch_scheduled_events()` and convert each event to a `DiscordEvent` (`creator_id`, `description`, start and end times, `location`, `status`, plus `recurrence_rule` and exceptions so hand-made series are matched);
   3. run `plan_sync` with `bot_user_id=self.user.id`;
-  4. apply the plan. CREATE becomes `guild.create_scheduled_event(entity_type=external, location=…, end_time=…)`, followed by `MeetupEventMap.record` and an optional announcement. UPDATE becomes `event.edit(...)`. CANCEL becomes `event.cancel()`, followed by `forget`.
+  4. apply the plan. MATCHED, REVIEW and SKIP need nothing; REVIEW could be posted to moderators. CREATE becomes `guild.create_scheduled_event(entity_type=external, location=…, end_time=…)`, followed by `MeetupEventMap.record` and an optional announcement. UPDATE becomes `event.edit(...)`. CANCEL becomes `event.cancel()`, followed by `forget`.
 
   Log only exception types, as the rest of the bot does. Feed or HTTP errors should skip that run, not cancel anything. `plan_sync` already refuses to cancel when the feed has no readable events.
 - **Dockerfile.** Add `meetup_events.py` to the `COPY` line. Bump the app `version` so Home Assistant shows the new options.

@@ -1,0 +1,53 @@
+{
+  "_source": "Hand-copied from a screenshot of the CFMG Facebook page's upcoming events taken 2026-12-09. Facebook events cannot be read by API, so this stays a manual fixture. End times were not shown (1h assumed).",
+  "timezone": "America/New_York",
+  "events": [
+    {
+      "name": "Lino Cut Printing of Fabric",
+      "start": "2026-12-09T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Open House",
+      "start": "2026-12-10T18:30",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Using the Fiber Laser & Vinyl Cutter",
+      "start": "2026-12-15T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Silversmith Workshop - Intro to Simple Bands",
+      "start": "2026-12-16T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Wilmington Input Output Meetup Group",
+      "start": "2027-01-06T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401",
+      "note": "repeating series (\"and 1 more\")"
+    },
+    {
+      "name": "Science Fiction Book Club - Neuromancer by William Gibson",
+      "start": "2027-01-12T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Intro to Blacksmithing - Part 1 of 2",
+      "start": "2027-01-13T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Open House",
+      "start": "2027-01-14T18:30",
+      "location": "808 S 17th St, Wilmington, NC 28401"
+    },
+    {
+      "name": "Wilmington Input Output Meetup Group",
+      "start": "2027-02-03T19:00",
+      "location": "808 S 17th St, Wilmington, NC 28401",
+      "note": "second date of the repeating series"
+    }
+  ]
+}

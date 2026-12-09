@@ -10,7 +10,7 @@ import argparse
 import asyncio
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -40,6 +40,10 @@ STATUS_SCHEDULED, STATUS_ACTIVE, STATUS_COMPLETED, STATUS_CANCELED = 1, 2, 3, 4
 
 class FeedError(ValueError):
     """The iCal feed could not be fetched or understood."""
+
+
+CREATE, UPDATE, CANCEL, MATCHED, REVIEW, SKIP = 'CREATE', 'UPDATE', 'CANCEL', 'MATCHED', 'REVIEW', 'SKIP'
+ACTIONS = (CREATE, UPDATE, CANCEL, MATCHED, REVIEW, SKIP)
 
 
 # ---------------------------------------------------------------- iCal parsing
@@ -273,6 +277,16 @@ def _instant(value):
 
 
 @dataclass(frozen=True)
+class SeriesException:
+    """One changed or cancelled occurrence of a recurring Discord event."""
+
+    original: datetime          # when the series would have put this occurrence (UTC)
+    start: datetime | None      # new start, or None if unchanged
+    end: datetime | None
+    canceled: bool = False
+
+
+@dataclass(frozen=True)
 class DiscordEvent:
     """The fields of an existing Discord scheduled event the plan reads."""
 
@@ -284,22 +298,289 @@ class DiscordEvent:
     end: datetime | None
     location: str
     status: int = STATUS_SCHEDULED
+    recurrence: dict | None = None     # Discord recurrence_rule, as the API returns it
+    exceptions: tuple = ()             # SeriesException per changed occurrence
 
     @classmethod
     def from_api(cls, data):
         """Build from Discord API JSON (the dry-run fixture uses the same shape)."""
         metadata = data.get('entity_metadata') or {}
         creator = data.get('creator_id')
+        exceptions = []
+        # Discord returns changed occurrences of a series in guild_scheduled_event_exceptions. The
+        # exception ID is a snowflake made from the occurrence's original start time.
+        for item in data.get('guild_scheduled_event_exceptions') or ():
+            exceptions.append(SeriesException(original=snowflake_time(item['event_exception_id']),
+                                              start=_instant(item.get('scheduled_start_time')),
+                                              end=_instant(item.get('scheduled_end_time')),
+                                              canceled=bool(item.get('is_canceled'))))
         return cls(id=int(data['id']), creator_id=int(creator) if creator else None,
                    name=data.get('name', ''), description=data.get('description') or '',
                    start=_instant(data.get('scheduled_start_time')),
                    end=_instant(data.get('scheduled_end_time')),
-                   location=metadata.get('location') or '', status=int(data.get('status', STATUS_SCHEDULED)))
+                   location=metadata.get('location') or '', status=int(data.get('status', STATUS_SCHEDULED)),
+                   recurrence=data.get('recurrence_rule') or None, exceptions=tuple(exceptions))
+
+
+# ---------------------------------------------------------------- recurring Discord events
+
+DISCORD_EPOCH_MS = 1420070400000
+FREQUENCY_YEARLY, FREQUENCY_MONTHLY, FREQUENCY_WEEKLY, FREQUENCY_DAILY = 0, 1, 2, 3
+MAX_OCCURRENCES = 500
+
+
+def snowflake_time(snowflake):
+    return datetime.fromtimestamp(((int(snowflake) >> 22) + DISCORD_EPOCH_MS) / 1000, timezone.utc)
+
+
+def time_snowflake(moment):
+    return (int(moment.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22
+
+
+@dataclass(frozen=True)
+class Occurrence:
+    """One dated instance of a Discord event: the event itself, or one date of a series."""
+
+    event: DiscordEvent
+    start: datetime
+    end: datetime
+
+    @property
+    def key(self):
+        return (self.event.id, self.start)
+
+    @property
+    def series(self):
+        return bool(self.event.recurrence)
+
+
+def _nth_weekday(year, month, n, weekday):
+    """The nth (1-5, or -1 for last) weekday (Monday=0) of a month, or None."""
+    if n < 0:
+        last = (date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1))
+        return last - timedelta(days=(last.weekday() - weekday) % 7)
+    first = date(year, month, 1)
+    day = first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    return day if day.month == month else None
+
+
+def _month_day(year, month, day):
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _series_dates(rule, first):
+    """Yield candidate dates for a Discord recurrence_rule, in order, starting from `first`."""
+    frequency = int(rule.get('frequency', FREQUENCY_MONTHLY))
+    interval = max(1, int(rule.get('interval') or 1))
+    if frequency == FREQUENCY_DAILY:
+        day = first
+        while True:
+            yield day
+            day += timedelta(days=interval)
+    elif frequency == FREQUENCY_WEEKLY:
+        weekdays = sorted(rule.get('by_weekday') or [first.weekday()])
+        week = first - timedelta(days=first.weekday())
+        while True:
+            for weekday in weekdays:
+                yield week + timedelta(days=weekday)
+            week += timedelta(weeks=interval)
+    elif frequency == FREQUENCY_MONTHLY:
+        year, month = first.year, first.month
+        while True:
+            days = [_nth_weekday(year, month, int(n['n']), int(n['day'])) for n in rule.get('by_n_weekday') or ()]
+            days += [_month_day(year, month, int(d)) for d in rule.get('by_month_day') or ()]
+            if not rule.get('by_n_weekday') and not rule.get('by_month_day'):
+                days.append(_month_day(year, month, first.day))
+            yield from sorted(d for d in days if d)
+            month += interval
+            year, month = year + (month - 1) // 12, (month - 1) % 12 + 1
+    elif frequency == FREQUENCY_YEARLY:
+        months = rule.get('by_month') or [first.month]
+        month_days = rule.get('by_month_day') or [first.day]
+        year = first.year
+        while True:
+            yield from sorted(d for d in (_month_day(year, int(m), int(md)) for m in months for md in month_days) if d)
+            year += interval
+    else:
+        yield first
+
+
+def occurrences(event, *, tz, until):
+    """Occurrences of a Discord event that start no later than `until`, after series exceptions.
+
+    Series repeat at the same local wall-clock time in `tz`, so an evening event stays in the
+    evening across DST changes.
+    """
+    if event.start is None:
+        return []
+    length = event.end - event.start if event.end and event.end > event.start else DEFAULT_DURATION
+    rule = event.recurrence
+    if not rule:
+        return [Occurrence(event, event.start, event.start + length)]
+    first = (_instant(rule.get('start')) or event.start).astimezone(tz)
+    rule_end = _instant(rule.get('end'))
+    count = rule.get('count')
+    changed = {exception.original: exception for exception in event.exceptions}
+    found, produced = [], 0
+    for day in _series_dates(rule, first.date()):
+        if day < first.date():
+            continue
+        start = datetime.combine(day, first.time(), tz).astimezone(timezone.utc)
+        if start > until or (rule_end and start > rule_end) or produced >= MAX_OCCURRENCES:
+            break
+        if count is not None and produced >= int(count):
+            break
+        produced += 1
+        exception = changed.get(start)
+        if exception and exception.canceled:
+            continue
+        new_start = (exception.start if exception and exception.start else start)
+        new_end = (exception.end if exception and exception.end else new_start + length)
+        found.append(Occurrence(event, new_start, new_end))
+    return found
+
+
+# ---------------------------------------------------------------- matching human-made events
+
+# Thresholds for matching a Meetup event to a Discord event someone created by hand.
+MATCH_WINDOW = timedelta(minutes=60)       # same local date and start within this → time matches
+NEAR_MISS_WINDOW = timedelta(hours=24)     # a strong title this close but outside MATCH_WINDOW → REVIEW
+MATCH_SCORE = 0.75                         # title similarity at or above this (with a time match) → MATCHED
+REVIEW_SCORE = 0.40                        # at or above this but below MATCH_SCORE (time matches) → REVIEW
+AMBIGUITY_MARGIN = 0.10                    # two strong candidates closer than this → REVIEW
+STOPWORDS = frozenset('a an and at for in of on or the to with'.split())
+
+
+def title_words(title):
+    text = (title or '').casefold().replace('&', ' and ').replace('+', ' and ')
+    text = re.sub(r"['’`]", '', text)
+    return re.findall(r'[^\W_]+', text)
+
+
+def normalize_title(title):
+    """Case, punctuation, spacing and '&' vs 'and' folded away."""
+    return ' '.join(title_words(title))
+
+
+def title_similarity(a, b):
+    """0..1: the average of containment (shared words / the shorter title) and overlap (Jaccard).
+
+    Stop words are ignored unless a title has nothing else. "Using the Fiber Laser" vs "Using the
+    Fiber Laser & Vinyl Cutter" is (3/3 + 3/5) / 2 = 0.80.
+    """
+    if normalize_title(a) == normalize_title(b):
+        return 1.0 if normalize_title(a) else 0.0
+    words_a, words_b = title_words(a), title_words(b)
+    left = set(w for w in words_a if w not in STOPWORDS) or set(words_a)
+    right = set(w for w in words_b if w not in STOPWORDS) or set(words_b)
+    if not left or not right:
+        return 0.0
+    shared = len(left & right)
+    return round((shared / min(len(left), len(right)) + shared / len(left | right)) / 2, 4)
+
+
+def price_text(description):
+    """The first line of a description that states a price ("$…" or "Free…"), unformatted."""
+    for line in (description or '').splitlines():
+        line = ' '.join(line.replace('*', ' ').split())
+        if line and ('$' in line or re.search(r'\bfree\b', line, re.IGNORECASE)):
+            return line
+    return ''
+
+
+def _signed_minutes(delta):
+    minutes = round(delta.total_seconds() / 60)
+    if minutes == 0:
+        return 'same start time'
+    return f'Discord starts {abs(minutes)} min {"later" if minutes > 0 else "earlier"}'
+
+
+@dataclass(frozen=True)
+class MatchInfo:
+    """A Discord event (or one occurrence of a series) compared with a Meetup event."""
+
+    discord_event_id: int
+    discord_name: str
+    start: datetime
+    end: datetime
+    confidence: float
+    reason: str
+    series: bool = False
+    differences: tuple = ()    # (field, Discord value, Meetup value)
+
+
+def _differences_from_meetup(item, occurrence):
+    event = occurrence.event
+    found = []
+    if occurrence.start != item.start.astimezone(timezone.utc):
+        found.append(('start', occurrence.start, item.start.astimezone(timezone.utc)))
+    if ' '.join(event.name.split()) != item.name:
+        found.append(('title', event.name, item.name))
+    theirs, ours = price_text(event.description), price_text(item.description)
+    if ours and theirs and theirs.casefold() != ours.casefold():  # no Discord price is unknown, not different
+        found.append(('price', theirs, ours))
+    return tuple(found)
+
+
+def _match_info(item, occurrence, score, reason):
+    return MatchInfo(occurrence.event.id, occurrence.event.name, occurrence.start, occurrence.end, score, reason,
+                     occurrence.series, _differences_from_meetup(item, occurrence))
+
+
+def match_human_event(item, candidates, *, tz, claimed=()):
+    """Decide MATCHED / REVIEW / CREATE for one Meetup event against human-made Discord occurrences.
+
+    Returns (action, [MatchInfo]). candidates: Occurrences of events the bot did not create.
+    """
+    for occurrence in candidates:
+        if marker_uid(occurrence.event.description) == item.uid:
+            return MATCHED, [_match_info(item, occurrence, 1.0, 'carries this event\'s Meetup sync ID')]
+    start = item.start.astimezone(timezone.utc)
+    day = item.start.astimezone(tz).date()
+    scored = []
+    for occurrence in candidates:
+        delta = occurrence.start - start
+        if abs(delta) > NEAR_MISS_WINDOW:
+            continue
+        score = title_similarity(item.name, occurrence.event.name)
+        in_window = abs(delta) <= MATCH_WINDOW and occurrence.start.astimezone(tz).date() == day
+        scored.append((score, in_window, delta, occurrence))
+    scored.sort(key=lambda s: (-s[0], abs(s[2]), s[3].event.id))
+
+    def explain(score, delta, occurrence, note=''):
+        words = 'same title' if score == 1.0 else f'title similarity {score:.2f}'
+        parts = [words, _signed_minutes(delta)]
+        if occurrence.series:
+            parts.append('occurrence of a recurring Discord series')
+        if note:
+            parts.append(note)
+        return '; '.join(parts)
+
+    strong = [s for s in scored if s[1] and s[0] >= MATCH_SCORE]
+    if len(strong) >= 2 and strong[0][0] - strong[1][0] < AMBIGUITY_MARGIN:
+        return REVIEW, [_match_info(item, o, sc, explain(sc, d, o, 'ambiguous: several Discord events fit'))
+                        for sc, _, d, o in strong]
+    if strong:
+        score, _, delta, occurrence = strong[0]
+        if occurrence.key in claimed:
+            return REVIEW, [_match_info(item, occurrence, score, explain(
+                score, delta, occurrence, f'already matched to {claimed[occurrence.key]!r}'))]
+        return MATCHED, [_match_info(item, occurrence, score, explain(score, delta, occurrence))]
+    weak = [s for s in scored if s[1] and REVIEW_SCORE <= s[0]]
+    near = [s for s in scored if not s[1] and s[0] >= MATCH_SCORE]
+    if weak or near:
+        found = [_match_info(item, o, sc, explain(sc, d, o, 'title only partly similar')) for sc, _, d, o in weak]
+        found += [_match_info(item, o, sc, explain(sc, d, o, 'similar title outside the match window'))
+                  for sc, _, d, o in near]
+        return REVIEW, found
+    return CREATE, []
 
 
 # ---------------------------------------------------------------- sync plan
 
-CREATE, UPDATE, CANCEL, SKIP = 'CREATE', 'UPDATE', 'CANCEL', 'SKIP'
 _COMPARED = (('name', 'name'), ('description', 'description'), ('scheduled_start_time', 'start'),
              ('scheduled_end_time', 'end'), ('location', 'location'))
 
@@ -314,6 +595,7 @@ class PlanItem:
     changes: tuple = ()
     reason: str = ''
     start: datetime | None = None
+    matches: tuple = ()        # MatchInfo for MATCHED and REVIEW
 
 
 def _differences(payload, existing):
@@ -329,22 +611,36 @@ def _differences(payload, existing):
     return tuple(changes)
 
 
-def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_location=''):
+def human_occurrences(existing, *, bot_user_id, tz, until):
+    """Scheduled or live occurrences of Discord events the bot did not create."""
+    found = []
+    for event in existing:
+        if event.creator_id != bot_user_id and event.status in (STATUS_SCHEDULED, STATUS_ACTIVE):
+            found += occurrences(event, tz=tz, until=until)
+    return sorted(found, key=lambda o: (o.start, o.event.id))
+
+
+def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_location='', tz=None):
     """Compare the feed to Discord's scheduled events and return a list of PlanItems.
 
     existing: DiscordEvents for the guild. uid_map: {discord_event_id: uid} from SQLite.
-    Only events created by bot_user_id are ever updated or cancelled.
+    Only events created by bot_user_id are ever updated or cancelled. Before a CREATE, the
+    Meetup event is matched against events people made by hand (MATCHED or REVIEW, never changed).
     """
     uid_map = uid_map or {}
+    tz = tz or zone(DEFAULT_TIMEZONE) or timezone.utc
     now = now.astimezone(timezone.utc)
     plan = []
     owned = {}
+    readable = [e.start for e in feed.events if not e.error]
+    until = (max(readable).astimezone(timezone.utc) if readable else now) + NEAR_MISS_WINDOW
+    human = human_occurrences(existing, bot_user_id=bot_user_id, tz=tz, until=until)
+    claimed = {}
+    marked = []
     for event in sorted(existing, key=lambda e: e.id):
         if event.creator_id != bot_user_id:
             if marker_uid(event.description):
-                plan.append(PlanItem(SKIP, event.name, marker_uid(event.description), event.id,
-                                     reason='has a Meetup marker but was not created by the bot; left alone',
-                                     start=event.start))
+                marked.append(event)
             continue
         uid = uid_map.get(event.id) or marker_uid(event.description)
         if uid is None:
@@ -396,13 +692,28 @@ def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_locatio
             continue
         payload = discord_payload(item, calendar_name=feed.name, default_location=default_location)
         if current is None:
-            plan.append(PlanItem(CREATE, payload['name'], item.uid, payload=payload, start=item.start))
+            action, matches = match_human_event(item, human, tz=tz, claimed=claimed)
+            if action == MATCHED:
+                match = matches[0]
+                claimed[(match.discord_event_id, match.start)] = item.name
+                plan.append(PlanItem(MATCHED, payload['name'], item.uid, match.discord_event_id, start=item.start,
+                                     reason=match.reason, matches=tuple(matches)))
+            else:
+                plan.append(PlanItem(action, payload['name'], item.uid, payload=payload, start=item.start,
+                                     matches=tuple(matches)))
             continue
         changes = _differences(payload, current)
         if changes:
             plan.append(PlanItem(UPDATE, payload['name'], item.uid, current_id, payload, changes, start=item.start))
         else:
             plan.append(PlanItem(SKIP, payload['name'], item.uid, current_id, reason='up to date', start=item.start))
+
+    matched_ids = {m.discord_event_id for p in plan if p.action == MATCHED for m in p.matches}
+    for event in marked:
+        if event.id not in matched_ids:
+            plan.append(PlanItem(SKIP, event.name, marker_uid(event.description), event.id,
+                                 reason='has a Meetup marker but was not created by the bot; left alone',
+                                 start=event.start))
 
     for uid, event in owned.items():
         if uid in seen:
@@ -419,9 +730,294 @@ def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_locatio
             continue
         plan.append(PlanItem(CANCEL, event.name, uid, event.id, reason='no longer in the Meetup feed',
                              start=event.start))
-    order = {CREATE: 0, UPDATE: 1, CANCEL: 2, SKIP: 3}
+    order = {action: index for index, action in enumerate(ACTIONS)}
     far = datetime.max.replace(tzinfo=timezone.utc)
     return sorted(plan, key=lambda p: (order[p.action], p.start or far, p.name))
+
+
+# ---------------------------------------------------------------- gap report
+
+@dataclass(frozen=True)
+class FacebookEvent:
+    """An event as listed on the guild's Facebook page (no API, so a hand-made fixture)."""
+
+    name: str
+    start: datetime
+    end: datetime
+    location: str = ''
+    note: str = ''
+
+
+def load_facebook(path, *, default_timezone=DEFAULT_TIMEZONE):
+    """Read {"timezone": …, "events": [{"name", "start", "end"?, "location"?, "note"?}]}.
+
+    Times without an offset are local to the fixture's timezone.
+    """
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    tz = zone(data.get('timezone') or default_timezone) if isinstance(data, dict) else zone(default_timezone)
+    items = data.get('events', []) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError('The Facebook fixture must list events.')
+    events = []
+    for item in items:
+        start = datetime.fromisoformat(item['start'])
+        start = start if start.tzinfo else start.replace(tzinfo=tz)
+        end = datetime.fromisoformat(item['end']) if item.get('end') else start + DEFAULT_DURATION
+        end = end if end.tzinfo else end.replace(tzinfo=tz)
+        events.append(FacebookEvent(' '.join(item['name'].split()), start.astimezone(timezone.utc),
+                                    end.astimezone(timezone.utc), item.get('location', ''), item.get('note', '')))
+    return sorted(events, key=lambda e: e.start)
+
+
+SOURCES = ('Meetup', 'Discord', 'Facebook')
+
+
+@dataclass(frozen=True)
+class Listing:
+    """One list's entry for an event: its title, start and a short pointer."""
+
+    name: str
+    start: datetime
+    detail: str = ''
+
+
+@dataclass
+class ReportRow:
+    listings: dict                     # source → Listing
+    missing: dict = field(default_factory=dict)   # source → 'missing' or 'beyond feed horizon' / 'beyond list'
+    notes: list = field(default_factory=list)
+
+    @property
+    def start(self):
+        return min(listing.start for listing in self.listings.values())
+
+    @property
+    def name(self):
+        for source in SOURCES:
+            if source in self.listings:
+                return self.listings[source].name
+        return ''
+
+
+@dataclass
+class GapReport:
+    horizon_end: datetime | None               # end of the last day the Meetup feed covers
+    facebook_end: datetime | None
+    on_meetup_only: list                       # CREATE PlanItems
+    needs_review: list                         # REVIEW PlanItems
+    in_discord_only: list                      # Occurrences within the feed horizon
+    beyond_horizon: list                       # Occurrences after it
+    continuing_series: list                    # next Occurrence of each series after the report's end
+    matched: list                              # MATCHED PlanItems
+    rows: list                                 # ReportRow, three-way
+    conflicts: list                            # ReportRow with a time conflict
+    facebook: bool = False
+
+
+def _day_end(moment, tz):
+    return datetime.combine(moment.astimezone(tz).date() + timedelta(days=1), time(), tz).astimezone(timezone.utc)
+
+
+def _fits(name, start, listing, tz):
+    """Title similarity if the two share a local date and start within MATCH_WINDOW, else None."""
+    if abs(listing.start - start) > MATCH_WINDOW or listing.start.astimezone(tz).date() != start.astimezone(tz).date():
+        return None
+    return title_similarity(name, listing.name)
+
+
+def gap_report(plan, feed, existing, *, bot_user_id, now, tz, facebook=None):
+    """What each list (Meetup, Discord and optionally Facebook) has that the others lack."""
+    now = now.astimezone(timezone.utc)
+    readable = [e for e in feed.events if not e.error]
+    horizon_end = _day_end(max(e.start for e in readable), tz) if readable else None
+    upcoming_facebook = [e for e in facebook or () if e.start > now]
+    facebook_end = _day_end(max(e.start for e in facebook), tz) if facebook else None
+    report_end = max([moment for moment in (horizon_end, facebook_end) if moment] or [now])
+
+    human = [o for o in human_occurrences(existing, bot_user_id=bot_user_id, tz=tz, until=report_end)
+             if o.start > now]
+    claimed = {(m.discord_event_id, m.start) for p in plan if p.action == MATCHED for m in p.matches}
+    reviewed = {(m.discord_event_id, m.start) for p in plan if p.action == REVIEW for m in p.matches}
+    unclaimed = [o for o in human if o.key not in claimed]
+    in_horizon = [o for o in unclaimed if horizon_end and o.start < horizon_end]
+    beyond = [o for o in unclaimed if not horizon_end or o.start >= horizon_end]
+    continuing = []
+    for event in existing:
+        if event.recurrence and event.creator_id != bot_user_id and event.status in (STATUS_SCHEDULED, STATUS_ACTIVE):
+            later = [o for o in occurrences(event, tz=tz, until=report_end + timedelta(days=400))
+                     if o.start >= report_end]
+            if later:
+                continuing.append(later[0])
+
+    feed_by_uid = {e.uid: e for e in readable}
+    existing_by_id = {e.id: e for e in existing}
+    rows = []
+    for item in plan:
+        meetup = feed_by_uid.get(item.uid)
+        if meetup is None or meetup.start <= now or meetup.status == 'CANCELLED':
+            continue
+        if item.action not in (CREATE, UPDATE, MATCHED, REVIEW, SKIP) or (item.action == SKIP and
+                                                                          item.reason != 'up to date'):
+            continue
+        listings = {'Meetup': Listing(meetup.name, meetup.start.astimezone(timezone.utc), meetup.url)}
+        if item.action == MATCHED:
+            match = item.matches[0]
+            series = ', recurring series' if match.series else ''
+            listings['Discord'] = Listing(match.discord_name, match.start,
+                                          f'event {match.discord_event_id}, made by hand{series}')
+        elif item.discord_event_id in existing_by_id:
+            event = existing_by_id[item.discord_event_id]
+            listings['Discord'] = Listing(event.name, event.start, f'event {event.id}, synced by the bot')
+        row = ReportRow(listings)
+        if item.action == REVIEW:
+            row.notes.append('possible Discord match needs review: ' + '; '.join(
+                f'{m.discord_name!r} {_clock(m.start, tz)}' for m in item.matches))
+        rows.append(row)
+    for occurrence in unclaimed:
+        detail = f'event {occurrence.event.id}' + (', recurring series' if occurrence.series else '')
+        if occurrence.key in reviewed:
+            detail += ', under REVIEW'
+        rows.append(ReportRow({'Discord': Listing(occurrence.event.name, occurrence.start, detail)}))
+
+    for event in upcoming_facebook:
+        best = None
+        for row in rows:
+            if 'Facebook' in row.listings:
+                continue
+            scores = [s for s in (_fits(event.name, event.start, listing, tz) for listing in row.listings.values())
+                      if s is not None]
+            if scores and max(scores) >= MATCH_SCORE and (best is None or max(scores) > best[0]):
+                best = (max(scores), row)
+        listing = Listing(event.name, event.start, event.note)
+        if best:
+            best[1].listings['Facebook'] = listing
+        else:
+            rows.append(ReportRow({'Facebook': listing}))
+
+    rows.sort(key=lambda r: (r.start, r.name))
+    conflicts = []
+    for row in rows:
+        ends = {'Meetup': horizon_end, 'Discord': None, 'Facebook': facebook_end}
+        for source in SOURCES if facebook is not None else SOURCES[:2]:
+            if source in row.listings:
+                continue
+            end = ends[source]
+            if end and row.start >= end:
+                row.missing[source] = 'beyond feed horizon' if source == 'Meetup' else 'beyond list'
+            else:
+                row.missing[source] = 'missing'
+        times = {source: listing.start for source, listing in row.listings.items()}
+        if len(set(times.values())) > 1:
+            row.notes.append('time conflict: ' + ', '.join(f'{source} {_clock(start, tz)}'
+                                                           for source, start in times.items())
+                             + ' — check with the organizer')
+            conflicts.append(row)
+        titles = {source: listing.name for source, listing in row.listings.items()}
+        if len({normalize_title(name) for name in titles.values()}) > 1:
+            row.notes.append('titles differ: ' + '; '.join(f'{source} {name!r}' for source, name in titles.items()))
+    return GapReport(horizon_end, facebook_end,
+                     [p for p in plan if p.action == CREATE], [p for p in plan if p.action == REVIEW],
+                     in_horizon, beyond, continuing, [p for p in plan if p.action == MATCHED], rows, conflicts,
+                     facebook is not None)
+
+
+def _clock(moment, tz):
+    return moment.astimezone(tz).strftime('%-I:%M %p')
+
+
+def _day(moment, tz):
+    return moment.astimezone(tz).strftime('%a %b %-d %Y')
+
+
+def _day_clock(moment, tz):
+    return f'{_day(moment, tz):<15} {_clock(moment, tz):>8}'
+
+
+def _series_text(rule):
+    names = {FREQUENCY_YEARLY: 'yearly', FREQUENCY_MONTHLY: 'monthly', FREQUENCY_WEEKLY: 'weekly',
+             FREQUENCY_DAILY: 'daily'}
+    text = names.get(int(rule.get('frequency', -1)), 'repeating')
+    ordinal = {1: 'first', 2: 'second', 3: 'third', 4: 'fourth', 5: 'fifth', -1: 'last'}
+    weekday = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+    for n in rule.get('by_n_weekday') or ():
+        text += f' on the {ordinal.get(int(n["n"]), n["n"])} {weekday[int(n["day"])]}'
+    return text
+
+
+def render_gaps(report, *, tz):
+    lines = ['', '=' * 78, 'GAP REPORT', '=' * 78]
+    if report.horizon_end:
+        last = report.horizon_end - timedelta(days=1)
+        lines.append(f'Meetup feed horizon: through {_day(last, tz)} (the feed lists only about the next 10 '
+                     'events; later dates are "beyond feed horizon", not missing).')
+    if report.facebook and report.facebook_end:
+        lines.append(f'Facebook list (manual fixture): through {_day(report.facebook_end - timedelta(days=1), tz)}.')
+
+    lines += ['', f'On Meetup, missing from Discord ({len(report.on_meetup_only)}; the sync would CREATE these)']
+    for item in report.on_meetup_only:
+        lines.append(f'  {_day_clock(item.start, tz)}  {item.name}')
+    if report.needs_review:
+        lines += ['', f'Needs review before creating ({len(report.needs_review)})']
+        for item in report.needs_review:
+            lines.append(f'  {_day_clock(item.start, tz)}  {item.name}')
+            for match in item.matches:
+                lines.append(f'      ? {match.discord_name!r} {_day(match.start, tz)} {_clock(match.start, tz)}, '
+                             f'confidence {match.confidence:.2f}: {match.reason}')
+
+    lines += ['', f'In Discord, missing from Meetup ({len(report.in_discord_only)}; for whoever posts to Meetup)']
+    for occurrence in report.in_discord_only:
+        series = '  [recurring series]' if occurrence.series else ''
+        lines.append(f'  {_day_clock(occurrence.start, tz)}  '
+                     f'{occurrence.event.name}{series}')
+    if not report.in_discord_only:
+        lines.append('  (none)')
+    lines += ['', f'In Discord, beyond feed horizon ({len(report.beyond_horizon)}; not missing, the feed '
+                  'does not reach these dates yet)']
+    for occurrence in report.beyond_horizon:
+        series = '  [recurring series]' if occurrence.series else ''
+        lines.append(f'  {_day_clock(occurrence.start, tz)}  '
+                     f'{occurrence.event.name}{series}')
+    for occurrence in report.continuing_series:
+        lines.append(f'  … {occurrence.event.name}: {_series_text(occurrence.event.recurrence)}; '
+                     f'continues, next {_day(occurrence.start, tz)} {_clock(occurrence.start, tz)}')
+
+    lines += ['', f'Matched ({len(report.matched)}; made by hand in Discord, never changed by the sync)']
+    for item in report.matched:
+        match = item.matches[0]
+        lines.append(f'  {_day_clock(item.start, tz)}  {item.name}  ↔  '
+                     f'{match.discord_name!r} (confidence {match.confidence:.2f})')
+        for key, theirs, ours in match.differences:
+            if key == 'start':
+                lines.append(f'      time:  Discord {_clock(theirs, tz)}, Meetup {_clock(ours, tz)}')
+            else:
+                lines.append(f'      {key}: Discord {theirs!r}, Meetup {ours!r}')
+        if not match.differences:
+            lines.append('      no differences in time, title or price')
+
+    columns = SOURCES if report.facebook else SOURCES[:2]
+    title = ' / '.join(columns)
+    lines += ['', f'Side by side ({title}; times are {tz.key if hasattr(tz, "key") else tz})',
+              f'  {"Date":<16} {"Event":<46} ' + ' '.join(f'{c:<10}' for c in columns)]
+    for row in report.rows:
+        cells = []
+        for source in columns:
+            if source in row.listings:
+                cells.append(f'{_clock(row.listings[source].start, tz):<10}')
+            else:
+                cells.append(f'{"(beyond)" if row.missing.get(source, "").startswith("beyond") else "MISSING":<10}')
+        name = row.name if len(row.name) <= 46 else row.name[:45] + '…'
+        lines.append(f'  {_day(row.start, tz):<16} {name:<46} ' + ' '.join(cells).rstrip())
+        for note in row.notes:
+            lines.append(f'      {note}')
+    lines.append('  (beyond) = after the last date that list covers, so absence there is expected.')
+
+    lines += ['', f'Check with the organizer ({len(report.conflicts)} time conflicts)']
+    for row in report.conflicts:
+        times = ', '.join(f'{source} {_clock(listing.start, tz)}' for source, listing in row.listings.items())
+        lines.append(f'  {_day(row.start, tz):<15}  {row.name}: {times}')
+    if not report.conflicts:
+        lines.append('  (none)')
+    return '\n'.join(line.rstrip() for line in lines) + '\n'
 
 
 # ---------------------------------------------------------------- storage
@@ -566,13 +1162,28 @@ def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=
                 lines.append(f'        {key}: {_show(old, tz)} → {_show(new, tz)}')
         elif item.action == CANCEL:
             lines.append(f'        Discord event {item.discord_event_id}, {_when(item.start, None, tz)}: {item.reason}')
+        elif item.action == MATCHED:
+            match = item.matches[0]
+            lines.append(f'        Meetup:   {_when(item.start, None, tz)}')
+            lines.append(f'        Discord:  {match.discord_name!r}, event {match.discord_event_id}, '
+                         f'{_when(match.start, None, tz)}; made by hand, never changed by the sync')
+            lines.append(f'        Match:    confidence {match.confidence:.2f}: {match.reason}')
+            for key, theirs, ours in match.differences:
+                lines.append(f'        Differs:  {key}: Discord {_show(theirs, tz)}, Meetup {_show(ours, tz)}')
+        elif item.action == REVIEW:
+            p = item.payload
+            lines.append(f'        Meetup:   {_when(p["scheduled_start_time"], p["scheduled_end_time"], tz)}'
+                         ' (not created until someone decides)')
+            for match in item.matches:
+                lines.append(f'        Maybe:    {match.discord_name!r}, event {match.discord_event_id}, '
+                             f'{_when(match.start, None, tz)}, confidence {match.confidence:.2f}: {match.reason}')
         else:
             when = f'{_when(item.start, None, tz)}: ' if item.start else ''
             lines.append(f'        {when}{item.reason}')
         lines.append(f'        UID: {item.uid or "(none)"}')
-    counts = {action: sum(1 for item in plan if item.action == action) for action in (CREATE, UPDATE, CANCEL, SKIP)}
+    counts = {action: sum(1 for item in plan if item.action == action) for action in ACTIONS}
     lines += ['', 'Summary: ' + ', '.join(f'{count} {action.lower()}' for action, count in counts.items())]
-    return '\n'.join(lines) + '\n'
+    return '\n'.join(line.rstrip() for line in lines) + '\n'
 
 
 def load_fixture(path):
@@ -599,6 +1210,7 @@ def main(argv=None):
     parser.add_argument('--map-db', help='Read UID mappings from this SQLite file (read-only)')
     parser.add_argument('--guild-id', type=int, default=0, help='Guild ID for --map-db lookups')
     parser.add_argument('--options', help='Home Assistant options.json to read meetup_* settings from')
+    parser.add_argument('--facebook', help='JSON fixture of Facebook page events, hand-copied (adds a column)')
     parser.add_argument('--now', help='Pretend the current time is this ISO 8601 timestamp')
     parser.add_argument('--timezone', default=DEFAULT_TIMEZONE, help='Time zone for display (default: %(default)s)')
     args = parser.parse_args(argv)
@@ -627,10 +1239,14 @@ def main(argv=None):
             uid_map = dict(database.execute('SELECT discord_event_id, uid FROM meetup_discord_events '
                                             'WHERE guild_id = ?', (args.guild_id,)).fetchall())
 
+    facebook = load_facebook(args.facebook) if args.facebook else None
+
     plan = plan_sync(feed, existing, bot_user_id=bot_user_id, now=now, uid_map=uid_map,
-                     default_location=settings.default_location)
+                     default_location=settings.default_location, tz=tz)
     sys.stdout.write(render_plan(plan, tz=tz, feed_events=feed.events, existing_count=len(existing),
                                  source=source, now=now, settings=settings if args.options else None))
+    report = gap_report(plan, feed, existing, bot_user_id=bot_user_id, now=now, tz=tz, facebook=facebook)
+    sys.stdout.write(render_gaps(report, tz=tz))
     return 0
 
 
