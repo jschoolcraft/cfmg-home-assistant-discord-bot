@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
+from html import unescape as html_unescape
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
 import sys
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -44,6 +47,8 @@ class FeedError(ValueError):
 
 CREATE, UPDATE, CANCEL, MATCHED, REVIEW, SKIP = 'CREATE', 'UPDATE', 'CANCEL', 'MATCHED', 'REVIEW', 'SKIP'
 ACTIONS = (CREATE, UPDATE, CANCEL, MATCHED, REVIEW, SKIP)
+
+LOG = logging.getLogger('occupancy_bot')
 
 
 # ---------------------------------------------------------------- iCal parsing
@@ -140,6 +145,8 @@ class MeetupEvent:
     all_day: bool = False
     recurring: bool = False
     error: str = ''
+    venue: str = ''            # From the event's Meetup page (see VenueLookup); the feed has no LOCATION.
+    venue_error: str = ''      # Why the page lookup failed, if it did.
 
 
 @dataclass
@@ -249,7 +256,7 @@ def discord_payload(event, *, calendar_name='', default_location=''):
     room = MAX_DESCRIPTION - len(tail) - 2
     body = _clip(body.strip(), room) if room > 1 else ''
     description = (body + '\n\n' + tail) if body else tail
-    location = event.location or default_location or event.url or 'See Meetup'
+    location = event.location or event.venue or default_location or event.url or 'See Meetup'
     return {
         'name': _clip(event.name or 'Meetup event', MAX_NAME),
         'description': description[:MAX_DESCRIPTION],
@@ -259,6 +266,17 @@ def discord_payload(event, *, calendar_name='', default_location=''):
         'entity_type': ENTITY_EXTERNAL,
         'privacy_level': PRIVACY_GUILD_ONLY,
     }
+
+
+def location_source(event, default_location=''):
+    """Where discord_payload takes the location from: feed, page, default, event URL or placeholder."""
+    if event.location:
+        return 'feed'
+    if event.venue:
+        return 'page'
+    if default_location:
+        return 'default'
+    return 'event URL' if event.url else 'placeholder'
 
 
 def marker_uid(description):
@@ -691,6 +709,8 @@ def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_locatio
                                  start=item.start))
             continue
         payload = discord_payload(item, calendar_name=feed.name, default_location=default_location)
+        if current is not None and item.venue_error and not (item.location or item.venue) and current.location:
+            payload['location'] = current.location  # Don't flip an off-site venue to the default on a failed fetch.
         if current is None:
             action, matches = match_human_event(item, human, tz=tz, claimed=claimed)
             if action == MATCHED:
@@ -1069,6 +1089,7 @@ class MeetupSettings:
     announce_channel_id: int | None
     interval_minutes: int
     default_location: str
+    fetch_venues: bool = True
 
 
 def meetup_settings(configuration):
@@ -1086,9 +1107,15 @@ def meetup_settings(configuration):
         location = ''
     if not isinstance(location, str):
         raise ValueError('meetup_default_location must be text.')
+    fetch_venues = configuration.get('meetup_fetch_venues')
+    if fetch_venues is None:
+        fetch_venues = True
+    if not isinstance(fetch_venues, bool):
+        raise ValueError('meetup_fetch_venues must be true or false.')
     return MeetupSettings(enabled=configuration.get('meetup_sync_enabled') is True, ical_url=url.strip(),
                           announce_channel_id=int(channel) if channel else None,
-                          interval_minutes=interval, default_location=' '.join(location.split()))
+                          interval_minutes=interval, default_location=' '.join(location.split()),
+                          fetch_venues=fetch_venues)
 
 
 # ---------------------------------------------------------------- fetching
@@ -1115,6 +1142,216 @@ async def _download(url):
         return await fetch_feed(session, url)
 
 
+# ---------------------------------------------------------------- venues from event pages
+
+MEETUP_HOST = 'www.meetup.com'
+USER_AGENT = 'CFMG-Discord-Bot/1.0 (Meetup venue lookup)'
+MAX_PAGE_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 3
+VENUE_TTL = timedelta(hours=12)          # A venue found (or a page with none) is reused this long.
+VENUE_FAILURE_TTL = timedelta(minutes=30)  # A failed fetch is retried after this.
+_LD_JSON = re.compile(r'<script\b[^>]*\btype\s*=\s*["\']application/ld\+json["\'][^>]*>(.*?)</script\s*>',
+                      re.IGNORECASE | re.DOTALL)
+
+
+class VenueError(ValueError):
+    """An event page could not be fetched or was refused."""
+
+
+def meetup_page_url(url):
+    """True for https://www.meetup.com/... URLs, the only pages the venue lookup will fetch."""
+    try:
+        parts = urlsplit(url or '')
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == 'https' and parts.hostname == MEETUP_HOST and port is None
+            and parts.username is None and parts.password is None)
+
+
+def _ld_objects(page):
+    for match in _LD_JSON.finditer(page):
+        try:
+            data = json.loads(match.group(1).strip())
+        except ValueError:
+            continue
+        pending = [data]
+        while pending:
+            item = pending.pop(0)
+            if isinstance(item, list):
+                pending[:0] = item
+            elif isinstance(item, dict):
+                yield item
+                if '@graph' in item:
+                    pending.insert(0, item['@graph'])
+
+
+def _types(item):
+    kind = item.get('@type')
+    kinds = kind if isinstance(kind, list) else [kind]
+    return {k for k in kinds if isinstance(k, str)}
+
+
+def _clean(value):
+    return ' '.join(html_unescape(value).split()) if isinstance(value, str) else ''
+
+
+def _place_text(place):
+    if isinstance(place, str):
+        return _clean(place)
+    name = _clean(place.get('name'))
+    address = place.get('address')
+    if isinstance(address, dict):
+        street = _clean(address.get('streetAddress')) or ', '.join(
+            part for part in (_clean(address.get('addressLocality')), _clean(address.get('addressRegion'))) if part)
+    else:
+        street = _clean(address)
+    if name and street:
+        if name.casefold() in street.casefold():
+            return street
+        if street.casefold() in name.casefold():
+            return name
+    return ', '.join(part for part in (name, street) if part)
+
+
+def venue_from_page(page, *, url=''):
+    """The location text in an event page's JSON-LD Event, or '' if the page names none.
+
+    A Place becomes 'Name, street address' (the name is dropped when the street already
+    contains it). An online-only event becomes 'Online event: <event URL>'. A hybrid event
+    with a Place gets ' (also online)'.
+    """
+    if isinstance(page, bytes):
+        page = page.decode('utf-8', 'replace')
+    events = [o for o in _ld_objects(page) if any(t == 'Event' or t.endswith('Event') for t in _types(o))]
+    events.sort(key=lambda o: 0 if url and o.get('url') == url else 1)
+    for event in events:
+        mode = event.get('eventAttendanceMode')
+        mode = mode if isinstance(mode, str) else ''
+        locations = event.get('location')
+        locations = locations if isinstance(locations, list) else [locations]
+        places, virtual = [], mode.endswith('OnlineEventAttendanceMode')
+        for location in locations:
+            if isinstance(location, dict) and 'VirtualLocation' in _types(location):
+                virtual = True
+            elif isinstance(location, (dict, str)) and _place_text(location):
+                places.append(_place_text(location))
+        if places and not mode.endswith('OnlineEventAttendanceMode'):
+            hybrid = virtual or mode.endswith('MixedEventAttendanceMode')
+            return places[0] + (' (also online)' if hybrid else '')
+        if virtual:
+            link = event.get('url') if meetup_page_url(event.get('url')) else url
+            return f'Online event: {link}' if link else 'Online event'
+    return ''
+
+
+async def fetch_event_page(session, url):
+    """GET a Meetup event page. Redirects are followed only within www.meetup.com."""
+    import aiohttp
+
+    for _ in range(MAX_REDIRECTS + 1):
+        if not meetup_page_url(url):
+            raise VenueError('not a www.meetup.com URL')
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15, connect=5), allow_redirects=False,
+                               headers={'User-Agent': USER_AGENT, 'Accept': 'text/html'}) as response:
+            if response.status in (301, 302, 303, 307, 308) and response.headers.get('Location'):
+                url = urljoin(url, response.headers['Location'])
+                continue
+            if response.status != 200:
+                raise VenueError(f'HTTP {response.status}')
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                data.extend(chunk)
+                if len(data) > MAX_PAGE_BYTES:
+                    raise VenueError('page is unexpectedly large')
+            return bytes(data)
+    raise VenueError('too many redirects')
+
+
+def saved_pages(directory):
+    """An offline fetcher for VenueLookup: <directory>/<last URL path segment>.html."""
+    directory = Path(directory)
+
+    async def fetch(url):
+        name = urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1]
+        try:
+            return (directory / f'{name}.html').read_bytes()
+        except OSError as error:
+            raise VenueError(f'no saved page {name}.html') from error
+
+    return fetch
+
+
+class VenueLookup:
+    """Fills MeetupEvent.venue from each event's Meetup page, one fetch per URL per run at most.
+
+    Keep one instance for the life of the bot: results are cached across runs (VENUE_TTL, or
+    VENUE_FAILURE_TTL after a failure), and a failed fetch reuses the last venue found. fetch is
+    an async callable url -> bytes; by default pages are fetched with aiohttp.
+    """
+
+    def __init__(self, fetch=None, *, ttl=VENUE_TTL, failure_ttl=VENUE_FAILURE_TTL):
+        self.fetch = fetch
+        self.ttl, self.failure_ttl = ttl, failure_ttl
+        self.cache = {}  # url -> (expires, venue, error)
+        self.stats = {}
+
+    def _wanted(self, event, now):
+        return (not event.error and not event.location and event.url and event.status != 'CANCELLED'
+                and (now is None or event.end > now))
+
+    async def apply(self, feed, *, now=None, session=None):
+        """A copy of feed whose events without a LOCATION carry the venue (or venue_error)."""
+        now = now.astimezone(timezone.utc) if now else None
+        clock = now or datetime.now(timezone.utc)
+        wanted = [e for e in feed.events if self._wanted(e, now)]
+        urls = {e.url for e in wanted}
+        self.cache = {url: entry for url, entry in self.cache.items() if url in urls}
+        self.stats = {'fetched': 0, 'cached': 0, 'failed': 0, 'refused': 0}
+        results = {}
+        fetch, owned_session = self.fetch, None
+        try:
+            for url in sorted(urls):
+                if not meetup_page_url(url):
+                    self.stats['refused'] += 1
+                    results[url] = ('', 'refused: not a www.meetup.com URL')
+                    continue
+                cached = self.cache.get(url)
+                if cached and cached[0] > clock:
+                    self.stats['cached'] += 1
+                    results[url] = cached[1:]
+                    continue
+                if fetch is None:
+                    import aiohttp
+
+                    if session is None:
+                        session = owned_session = aiohttp.ClientSession()
+                    fetch = lambda target: fetch_event_page(session, target)  # noqa: E731
+                try:
+                    venue, problem = venue_from_page(await fetch(url), url=url), ''
+                    self.stats['fetched'] += 1
+                    self.cache[url] = (clock + self.ttl, venue, '')
+                except Exception as error:  # One bad page must not stop the sync.
+                    reason = str(error) if isinstance(error, VenueError) else type(error).__name__
+                    LOG.warning('Meetup venue lookup failed for %s: %s', url, reason)
+                    self.stats['failed'] += 1
+                    stale = cached[1] if cached else ''
+                    venue = stale
+                    problem = f'fetch failed: {reason}' + ('; using the last venue found' if stale else '')
+                    self.cache[url] = (clock + self.failure_ttl, venue, problem)
+                results[url] = (venue, problem)
+        finally:
+            if owned_session is not None:
+                await owned_session.close()
+        events = []
+        for event in feed.events:
+            if event.url in results and self._wanted(event, now):
+                venue, error = results[event.url]
+                event = replace(event, venue=venue, venue_error=error)
+            events.append(event)
+        return Feed(name=feed.name, events=events)
+
+
 # ---------------------------------------------------------------- dry run
 
 def _when(start, end, tz, all_day=False):
@@ -1138,12 +1375,41 @@ def _show(value, tz):
     return repr(text if len(text) <= 70 else text[:67] + '...')
 
 
-def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=None):
+def _where(event, location, default_location):
+    note = f'from {location_source(event, default_location)}'
+    if event.venue_error:
+        note += f'; page {event.venue_error}'
+    return f'{location}  ({note})'
+
+
+def render_locations(feed_events, *, tz, now, default_location='', feed_name=''):
+    """Each upcoming feed event's Discord location and where it came from; off-site venues flagged."""
+    upcoming = sorted((e for e in feed_events if not e.error and e.status != 'CANCELLED' and e.end > now),
+                      key=lambda e: (e.start, e.uid))
+    lines = ['', 'Locations (upcoming feed events):']
+    if not upcoming:
+        lines.append('  (none)')
+    offsite = 0
+    for event in upcoming:
+        location = discord_payload(event, calendar_name=feed_name, default_location=default_location)['location']
+        away = bool(default_location) and location.casefold() != default_location.casefold()
+        offsite += away
+        lines.append(f'  {_day_clock(event.start, tz)}  {event.name}')
+        lines.append(f'      {"NOT THE SHOP: " if away else ""}{_where(event, location, default_location)}')
+    if default_location:
+        lines.append(f'  {offsite} of {len(upcoming)} not at the default location ({default_location}).')
+    return '\n'.join(line.rstrip() for line in lines) + '\n'
+
+
+def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=None, default_location='',
+                venues=''):
     events = {e.uid: e for e in feed_events}
     lines = ['Meetup → Discord scheduled events: sync plan (DRY RUN, nothing was changed)',
              f'Feed:     {source} ({len(feed_events)} events)',
              f'Discord:  {existing_count} existing scheduled events',
              f'Now:      {_show(now, tz)}']
+    if venues:
+        lines.append(f'Venues:   {venues}')
     if settings is not None:
         lines.append(f'Sync:     enabled={str(settings.enabled).lower()}, every {settings.interval_minutes} min, '
                      f'announce channel: {settings.announce_channel_id or "(none)"}')
@@ -1154,7 +1420,7 @@ def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=
         if item.action == CREATE:
             p = item.payload
             lines.append(f'        When:     {_when(p["scheduled_start_time"], p["scheduled_end_time"], tz, meetup.all_day)}')
-            lines.append(f'        Where:    {p["location"]}' + ('' if meetup.location else '  (feed has no LOCATION)'))
+            lines.append(f'        Where:    {_where(meetup, p["location"], default_location)}')
             lines.append(f'        Details:  {len(p["description"])}/{MAX_DESCRIPTION} chars, {meetup.url or "no URL"}')
         elif item.action == UPDATE:
             lines.append(f'        Discord event {item.discord_event_id}')
@@ -1213,6 +1479,10 @@ def main(argv=None):
     parser.add_argument('--facebook', help='JSON fixture of Facebook page events, hand-copied (adds a column)')
     parser.add_argument('--now', help='Pretend the current time is this ISO 8601 timestamp')
     parser.add_argument('--timezone', default=DEFAULT_TIMEZONE, help='Time zone for display (default: %(default)s)')
+    parser.add_argument('--venues', metavar='fetch|off|DIR',
+                        help='Look up venues on Meetup event pages: fetch them, off, or read saved pages '
+                             '<DIR>/<event id>.html. Default: fetch for the live feed (unless meetup_fetch_venues '
+                             'is false), off with --ics.')
     args = parser.parse_args(argv)
 
     configuration = {}
@@ -1229,6 +1499,19 @@ def main(argv=None):
         raw, source = asyncio.run(_download(url)), url
     feed = parse_feed(raw)
 
+    venues = args.venues or ('fetch' if settings.fetch_venues and not args.ics else 'off')
+    if venues == 'off':
+        venue_status = 'not looked up (feed LOCATION, then meetup_default_location)'
+    else:
+        if venues == 'fetch':
+            lookup, where = VenueLookup(), 'fetched from www.meetup.com'
+        elif Path(venues).is_dir():
+            lookup, where = VenueLookup(saved_pages(venues)), f'saved pages in {venues}'
+        else:
+            parser.error(f'--venues: {venues!r} is not fetch, off or a directory')
+        feed = asyncio.run(lookup.apply(feed, now=now))
+        venue_status = where + ' (' + ', '.join(f'{count} {key}' for key, count in lookup.stats.items()) + ')'
+
     bot_user_id, existing = (None, [])
     if args.existing:
         bot_user_id, existing = load_fixture(args.existing)
@@ -1244,7 +1527,10 @@ def main(argv=None):
     plan = plan_sync(feed, existing, bot_user_id=bot_user_id, now=now, uid_map=uid_map,
                      default_location=settings.default_location, tz=tz)
     sys.stdout.write(render_plan(plan, tz=tz, feed_events=feed.events, existing_count=len(existing),
-                                 source=source, now=now, settings=settings if args.options else None))
+                                 source=source, now=now, settings=settings if args.options else None,
+                                 default_location=settings.default_location, venues=venue_status))
+    sys.stdout.write(render_locations(feed.events, tz=tz, now=now, default_location=settings.default_location,
+                                      feed_name=feed.name))
     report = gap_report(plan, feed, existing, bot_user_id=bot_user_id, now=now, tz=tz, facebook=facebook)
     sys.stdout.write(render_gaps(report, tz=tz))
     return 0

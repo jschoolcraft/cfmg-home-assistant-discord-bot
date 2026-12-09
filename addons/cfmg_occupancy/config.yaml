@@ -33,6 +33,7 @@ options:
   meetup_announce_channel_id: ""
   meetup_sync_interval_minutes: 60
   meetup_default_location: "Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC"
+  meetup_fetch_venues: true
 schema:
   discord_token: password
   guild_id: str
@@ -61,4 +62,5 @@ schema:
   meetup_announce_channel_id: str?
   meetup_sync_interval_minutes: int(15,1440)
   meetup_default_location: str?
+  meetup_fetch_venues: bool
 

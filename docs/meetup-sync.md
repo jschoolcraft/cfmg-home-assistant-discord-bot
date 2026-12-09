@@ -8,7 +8,7 @@
 2. **Shape for Discord.** Each event becomes an **external** scheduled event (guild-only) with:
    - the name, cut to 100 characters;
    - the description, cut to 1000 characters, with Meetup's repeated group name removed, followed by the event URL and a final marker line, `Meetup sync ID: <iCal UID>`. The marker is never truncated;
-   - the location (100 characters). The current feed has no `LOCATION`, so this falls back to `meetup_default_location` and then to the Meetup event URL.
+   - the location (100 characters), taken from the first of: the feed's `LOCATION`, the venue on the event's Meetup page (see [Venues](#venues)), `meetup_default_location`, then the Meetup event URL. The current feed has no `LOCATION`.
 3. **Match the bot's events.** The iCal `UID` is the key. Existing Discord events are matched first through the SQLite map at `/data/meetup_events.sqlite3` (`guild_id, uid → discord_event_id`) and then through the marker line. An event counts as the sync's own only if **the bot created it**. Events from other creators are never changed, even when they carry a marker.
 4. **Match events people made by hand.** CFMG already posts events to Discord by hand. Before planning a CREATE, the sync compares the Meetup event with every scheduled or live Discord event the bot did not create:
    - A hand-made event that carries this event's marker is a match wherever it is.
@@ -29,6 +29,21 @@
 
 Past bot events that drop out of the feed are left alone. Hand-made Discord events that match nothing (board meetings and so on) are not part of the plan; they appear in the gap report.
 
+## Venues
+
+The iCal feed has no `LOCATION`, but each event page (the feed's `URL`) has a JSON-LD `Event` in a `<script type="application/ld+json">` block. Unless `meetup_fetch_venues` is off, `VenueLookup` fetches the page of each upcoming, uncancelled feed event that has no `LOCATION`, and reads the venue from it:
+
+- A `Place` becomes `Name, street address`. The name is left out when the street address already contains it. With no street address, the town and state are used.
+- An online-only event (`OnlineEventAttendanceMode`, or only a `VirtualLocation`) becomes `Online event: <event URL>`. A hybrid event keeps its place and adds ` (also online)`.
+- A page with no usable JSON-LD gives no venue, so the event falls back to `meetup_default_location`.
+
+The lookup is careful with Meetup:
+
+- It only fetches `https://www.meetup.com/` URLs. Other URLs are refused without a request. A redirect is followed (up to 3) only if it stays on `www.meetup.com`.
+- Each fetch has a 15-second timeout, sends `User-Agent: CFMG-Discord-Bot/1.0 (Meetup venue lookup)` and reads at most 2 MiB.
+- Each URL is fetched at most once per run. Keep one `VenueLookup` for the life of the bot. It then caches a venue (or a page with none) for 12 hours and a failure for 30 minutes, so an hourly sync fetches each page about twice a day.
+- A failed fetch is logged as a warning and never stops the sync. The event reuses the last venue found for it, if any. If there is none, the plan keeps the location already on the bot's Discord event instead of changing it to the default. A new event uses the default.
+
 ## Gap report
 
 After the plan, the dry run prints a gap report:
@@ -48,7 +63,8 @@ These app options are in `config.yaml`. The sync is off by default.
 | `meetup_ical_url` | the CFMG group feed | Public iCal URL. Must be `https`. |
 | `meetup_announce_channel_id` | blank | Optional text channel for announcing newly created events. |
 | `meetup_sync_interval_minutes` | `60` | Time between syncs, from 15 to 1440 minutes. |
-| `meetup_default_location` | Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC | Location for events without a `LOCATION` (the Meetup feed currently has none; the address is on each event page). Set it to blank to use the Meetup link instead. |
+| `meetup_default_location` | Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC | Location for events with no `LOCATION` and no venue from the event page. Set it to blank to use the Meetup link instead. |
+| `meetup_fetch_venues` | `true` | Look up each event's venue on its Meetup page. Turn it off from the app's **Configuration** tab to stop fetching event pages. |
 
 `meetup_settings(configuration)` validates these options.
 
@@ -76,6 +92,9 @@ Other flags:
 - `--bot-user-id` overrides the bot ID set in the fixture.
 - `--timezone` sets the time zone for display and for the same-day matching rule (default `America/New_York`).
 - `--facebook` adds the Facebook column to the gap report.
+- `--venues fetch|off|DIR` controls the venue lookup: `fetch` the event pages, `off`, or read saved pages from `DIR/<event id>.html` (no network). The default is `fetch` for the live feed (`off` if `meetup_fetch_venues` is false) and `off` with `--ics`. `tests/fixtures/meetup/pages` has saved pages for the 2026-12-09 feed (one real, three synthetic).
+
+Each CREATE's `Where:` line says where the location came from (`feed`, `page`, `default` or `event URL`) and why a page lookup failed. A **Locations** section after the plan lists every upcoming feed event's location and its source, and marks any that are not the default location `NOT THE SHOP`.
 
 The fixture is Discord API JSON for guild scheduled events. It can be a bare list or `{"bot_user_id": "…", "events": [...]}`. The output lists each CREATE, UPDATE (with field diffs), CANCEL, MATCHED and REVIEW (with confidence and reason) and SKIP (with a reason), a summary line, and then the gap report.
 
@@ -84,7 +103,7 @@ The fixture is Discord API JSON for guild scheduled events. It can be a bare lis
 - **Hardik's buy-in.** It's his repository and his bot.
 - **A bot with Manage Events.** Discord calls the permission *Create Events* / *Manage Events* (`MANAGE_EVENTS`). The bot needs **Send Messages** in the announce channel if one is set. The current intents (`guilds`) are enough to list scheduled events.
 - **Wiring in `bot.py`.** Read `meetup_settings` in `OccupancyBot.__init__`. If the sync is enabled, initialize `MeetupEventMap` in `setup_hook` and start a loop like `poll_home_assistant`. Each `meetup_sync_interval_minutes`, the loop should:
-  1. fetch the feed with `fetch_feed`;
+  1. fetch the feed with `fetch_feed` and, if `meetup_fetch_venues` is on, fill in venues with `await self.venue_lookup.apply(feed, now=now, session=session)`, using a `VenueLookup` created once in `__init__`;
   2. list `guild.fetch_scheduled_events()` and convert each event to a `DiscordEvent` (`creator_id`, `description`, start and end times, `location`, `status`, plus `recurrence_rule` and exceptions so hand-made series are matched);
   3. run `plan_sync` with `bot_user_id=self.user.id`;
   4. apply the plan. MATCHED, REVIEW and SKIP need nothing; REVIEW could be posted to moderators. CREATE becomes `guild.create_scheduled_event(entity_type=external, location=…, end_time=…)`, followed by `MeetupEventMap.record` and an optional announcement. UPDATE becomes `event.edit(...)`. CANCEL becomes `event.cancel()`, followed by `forget`.
