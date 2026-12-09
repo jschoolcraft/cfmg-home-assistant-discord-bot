@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
@@ -147,6 +148,8 @@ class MeetupEvent:
     error: str = ''
     venue: str = ''            # From the event's Meetup page (see VenueLookup); the feed has no LOCATION.
     venue_error: str = ''      # Why the page lookup failed, if it did.
+    image: str = ''            # Cover image URL from the same page (see best_image).
+    image_error: str = ''      # Why the page gave no image, if its fetch failed.
 
 
 @dataclass
@@ -318,6 +321,7 @@ class DiscordEvent:
     status: int = STATUS_SCHEDULED
     recurrence: dict | None = None     # Discord recurrence_rule, as the API returns it
     exceptions: tuple = ()             # SeriesException per changed occurrence
+    image: str | None = None           # cover image hash; None when the event has no cover
 
     @classmethod
     def from_api(cls, data):
@@ -337,7 +341,8 @@ class DiscordEvent:
                    start=_instant(data.get('scheduled_start_time')),
                    end=_instant(data.get('scheduled_end_time')),
                    location=metadata.get('location') or '', status=int(data.get('status', STATUS_SCHEDULED)),
-                   recurrence=data.get('recurrence_rule') or None, exceptions=tuple(exceptions))
+                   recurrence=data.get('recurrence_rule') or None, exceptions=tuple(exceptions),
+                   image=data.get('image') or None)
 
 
 # ---------------------------------------------------------------- recurring Discord events
@@ -614,6 +619,8 @@ class PlanItem:
     reason: str = ''
     start: datetime | None = None
     matches: tuple = ()        # MatchInfo for MATCHED and REVIEW
+    cover: str = ''            # Meetup image URL to upload as the Discord cover, if any
+    cover_note: str = ''       # why no cover is sent (or a caveat about the one that is)
 
 
 def _differences(payload, existing):
@@ -638,14 +645,46 @@ def human_occurrences(existing, *, bot_user_id, tz, until):
     return sorted(found, key=lambda o: (o.start, o.event.id))
 
 
-def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_location='', tz=None):
+def plan_cover(item, target=None, *, covers=None, enabled=True, hand_made=False):
+    """(cover URL to send or '', note) for one Meetup event and its Discord event (None: not created yet).
+
+    covers: {discord_event_id: image URL the sync last applied}. A bot event is re-sent a cover only
+    when the Meetup image changed. A hand-made event gets one only if it has no cover and is not a
+    recurring series; its own cover is never replaced. A missing image never removes a cover.
+    """
+    if not enabled:
+        return '', 'cover images are off (meetup_sync_cover_images)'
+    if not item.image:
+        if item.image_error:
+            return '', f'no image: page {item.image_error}'
+        return '', 'no image on the Meetup page'
+    if not cover_image_url(item.image):
+        return '', f'refused: {item.image} is not on meetupstatic.com'
+    if target is None:
+        return item.image, ''
+    if hand_made:
+        if target.recurrence:
+            return '', 'hand-made recurring series; its cover is left alone'
+        if target.image:
+            return '', 'hand-made event already has a cover; left alone'
+        return item.image, 'hand-made event has no cover; only the cover is added'
+    if (covers or {}).get(target.id) == item.image:
+        return '', 'unchanged since last applied'
+    return item.image, ''
+
+
+def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_location='', tz=None, covers=None,
+              cover_images=True):
     """Compare the feed to Discord's scheduled events and return a list of PlanItems.
 
     existing: DiscordEvents for the guild. uid_map: {discord_event_id: uid} from SQLite.
+    covers: {discord_event_id: cover image URL last applied} from SQLite.
     Only events created by bot_user_id are ever updated or cancelled. Before a CREATE, the
-    Meetup event is matched against events people made by hand (MATCHED or REVIEW, never changed).
+    Meetup event is matched against events people made by hand (MATCHED or REVIEW, never changed
+    except to add a cover to one that has none; see plan_cover).
     """
     uid_map = uid_map or {}
+    by_id = {event.id: event for event in existing}
     tz = tz or zone(DEFAULT_TIMEZONE) or timezone.utc
     now = now.astimezone(timezone.utc)
     plan = []
@@ -716,17 +755,25 @@ def plan_sync(feed, existing, *, bot_user_id, now, uid_map=None, default_locatio
             if action == MATCHED:
                 match = matches[0]
                 claimed[(match.discord_event_id, match.start)] = item.name
+                cover, note = plan_cover(item, by_id[match.discord_event_id], covers=covers,
+                                         enabled=cover_images, hand_made=True)
                 plan.append(PlanItem(MATCHED, payload['name'], item.uid, match.discord_event_id, start=item.start,
-                                     reason=match.reason, matches=tuple(matches)))
+                                     reason=match.reason, matches=tuple(matches), cover=cover, cover_note=note))
             else:
+                cover, note = plan_cover(item, enabled=cover_images)
                 plan.append(PlanItem(action, payload['name'], item.uid, payload=payload, start=item.start,
-                                     matches=tuple(matches)))
+                                     matches=tuple(matches), cover=cover, cover_note=note))
             continue
         changes = _differences(payload, current)
+        cover, note = plan_cover(item, current, covers=covers, enabled=cover_images)
+        if cover:
+            changes += (('image', (covers or {}).get(current_id), cover),)
         if changes:
-            plan.append(PlanItem(UPDATE, payload['name'], item.uid, current_id, payload, changes, start=item.start))
+            plan.append(PlanItem(UPDATE, payload['name'], item.uid, current_id, payload, changes, start=item.start,
+                                 cover=cover, cover_note=note))
         else:
-            plan.append(PlanItem(SKIP, payload['name'], item.uid, current_id, reason='up to date', start=item.start))
+            plan.append(PlanItem(SKIP, payload['name'], item.uid, current_id, reason='up to date', start=item.start,
+                                 cover_note=note))
 
     matched_ids = {m.discord_event_id for p in plan if p.action == MATCHED for m in p.matches}
     for event in marked:
@@ -1058,6 +1105,12 @@ class MeetupEventMap:
                     discord_event_id INTEGER NOT NULL UNIQUE,
                     PRIMARY KEY (guild_id, uid)
                 );
+                CREATE TABLE IF NOT EXISTS meetup_event_covers (
+                    guild_id INTEGER NOT NULL,
+                    discord_event_id INTEGER NOT NULL,
+                    image_url TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, discord_event_id)
+                );
                 COMMIT;
             ''')
 
@@ -1072,6 +1125,22 @@ class MeetupEventMap:
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute('DELETE FROM meetup_discord_events WHERE guild_id = ? AND discord_event_id = ?',
                              (guild_id, discord_event_id))
+            database.execute('DELETE FROM meetup_event_covers WHERE guild_id = ? AND discord_event_id = ?',
+                             (guild_id, discord_event_id))
+
+    def record_cover(self, guild_id, discord_event_id, image_url):
+        """Remember the Meetup image URL uploaded as this event's cover, so it is not sent again."""
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute('''
+                INSERT INTO meetup_event_covers (guild_id, discord_event_id, image_url) VALUES (?, ?, ?)
+                ON CONFLICT (guild_id, discord_event_id) DO UPDATE SET image_url = excluded.image_url
+            ''', (guild_id, discord_event_id, image_url))
+
+    def covers(self, guild_id):
+        with closing(sqlite3.connect(self.path)) as database:
+            return dict(database.execute('''
+                SELECT discord_event_id, image_url FROM meetup_event_covers WHERE guild_id = ?
+            ''', (guild_id,)).fetchall())
 
     def by_discord_id(self, guild_id):
         with closing(sqlite3.connect(self.path)) as database:
@@ -1090,6 +1159,7 @@ class MeetupSettings:
     interval_minutes: int
     default_location: str
     fetch_venues: bool = True
+    cover_images: bool = True
 
 
 def meetup_settings(configuration):
@@ -1107,15 +1177,19 @@ def meetup_settings(configuration):
         location = ''
     if not isinstance(location, str):
         raise ValueError('meetup_default_location must be text.')
-    fetch_venues = configuration.get('meetup_fetch_venues')
-    if fetch_venues is None:
-        fetch_venues = True
-    if not isinstance(fetch_venues, bool):
-        raise ValueError('meetup_fetch_venues must be true or false.')
+    flags = {}
+    for option in ('meetup_fetch_venues', 'meetup_sync_cover_images'):
+        value = configuration.get(option)
+        if value is None:
+            value = True
+        if not isinstance(value, bool):
+            raise ValueError(f'{option} must be true or false.')
+        flags[option] = value
     return MeetupSettings(enabled=configuration.get('meetup_sync_enabled') is True, ical_url=url.strip(),
                           announce_channel_id=int(channel) if channel else None,
                           interval_minutes=interval, default_location=' '.join(location.split()),
-                          fetch_venues=fetch_venues)
+                          fetch_venues=flags['meetup_fetch_venues'],
+                          cover_images=flags['meetup_sync_cover_images'])
 
 
 # ---------------------------------------------------------------- fetching
@@ -1214,6 +1288,15 @@ def _place_text(place):
     return ', '.join(part for part in (name, street) if part)
 
 
+def _page_events(page, url):
+    """JSON-LD Event objects on a page, the one whose url is `url` first."""
+    if isinstance(page, bytes):
+        page = page.decode('utf-8', 'replace')
+    events = [o for o in _ld_objects(page) if any(t == 'Event' or t.endswith('Event') for t in _types(o))]
+    events.sort(key=lambda o: 0 if url and o.get('url') == url else 1)
+    return events
+
+
 def venue_from_page(page, *, url=''):
     """The location text in an event page's JSON-LD Event, or '' if the page names none.
 
@@ -1221,10 +1304,10 @@ def venue_from_page(page, *, url=''):
     contains it). An online-only event becomes 'Online event: <event URL>'. A hybrid event
     with a Place gets ' (also online)'.
     """
-    if isinstance(page, bytes):
-        page = page.decode('utf-8', 'replace')
-    events = [o for o in _ld_objects(page) if any(t == 'Event' or t.endswith('Event') for t in _types(o))]
-    events.sort(key=lambda o: 0 if url and o.get('url') == url else 1)
+    return _venue(_page_events(page, url), url)
+
+
+def _venue(events, url):
     for event in events:
         mode = event.get('eventAttendanceMode')
         mode = mode if isinstance(mode, str) else ''
@@ -1243,6 +1326,160 @@ def venue_from_page(page, *, url=''):
             link = event.get('url') if meetup_page_url(event.get('url')) else url
             return f'Online event: {link}' if link else 'Online event'
     return ''
+
+
+# ---------------------------------------------------------------- cover images from event pages
+
+COVER_DOMAIN = 'meetupstatic.com'
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_TYPES = {'image/jpeg': (b'\xff\xd8\xff',), 'image/png': (b'\x89PNG\r\n\x1a\n',),
+               'image/gif': (b'GIF87a', b'GIF89a'), 'image/webp': (b'RIFF',)}
+# meetupstatic.com serves WebP for a .jpg URL to clients that accept it; ask for the file's own type.
+COVER_ACCEPT = 'image/jpeg, image/png, image/gif;q=0.8'
+COVER_ASPECT = 800 / 320    # Discord's recommended cover shape; only breaks ties between equal sizes.
+_IMAGE_SIZE = re.compile(r'/(\d{1,5})x(\d{1,5})\.[A-Za-z]+$')
+
+
+def cover_image_url(url):
+    """True for https URLs on meetupstatic.com or its subdomains, the only cover images downloaded."""
+    try:
+        parts = urlsplit(url or '')
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or '').lower()
+    return (parts.scheme == 'https' and (host == COVER_DOMAIN or host.endswith('.' + COVER_DOMAIN))
+            and port is None and parts.username is None and parts.password is None)
+
+
+def _image_candidates(value):
+    """(url, width, height) for a JSON-LD image: a URL, an ImageObject or a list of either."""
+    items = value if isinstance(value, list) else [value]
+    for item in items:
+        width = height = 0
+        if isinstance(item, dict):
+            link = item.get('contentUrl') or item.get('url')
+            try:
+                width, height = int(item.get('width') or 0), int(item.get('height') or 0)
+            except (TypeError, ValueError):
+                width = height = 0
+        else:
+            link = item
+        if not isinstance(link, str) or not link.strip():
+            continue
+        link = link.strip()
+        if not (width and height):
+            size = _IMAGE_SIZE.search(urlsplit(link).path)
+            width, height = (int(size.group(1)), int(size.group(2))) if size else (0, 0)
+        yield link, width, height
+
+
+def best_image(value):
+    """The image URL to use as a cover: the largest listed (by the WxH in Meetup's URLs or the
+    ImageObject's width and height), preferring meetupstatic.com, then the shape nearest 800x320."""
+    best, best_key = '', None
+    for index, (link, width, height) in enumerate(_image_candidates(value)):
+        aspect = width / height if width and height else 0
+        key = (cover_image_url(link), width * height, -abs(aspect - COVER_ASPECT), -index)
+        if best_key is None or key > best_key:
+            best, best_key = link, key
+    return best
+
+
+def image_from_page(page, *, url=''):
+    """The cover image URL from an event page's JSON-LD Event, or ''."""
+    return _image(_page_events(page, url))
+
+
+def _image(events):
+    for event in events:
+        image = best_image(event.get('image'))
+        if image:
+            return image
+    return ''
+
+
+def image_data_uri(data, content_type):
+    """A base64 data URI for Discord's 'image' field. Raises VenueError for a refused image."""
+    kind = (content_type or '').split(';', 1)[0].strip().lower()
+    if kind not in IMAGE_TYPES:
+        raise VenueError(f'refused: content type {kind or "(none)"} is not jpeg, png, gif or webp')
+    if len(data) > MAX_IMAGE_BYTES:
+        raise VenueError(f'refused: image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB')
+    if not data.startswith(IMAGE_TYPES[kind]) or (kind == 'image/webp' and data[8:12] != b'WEBP'):
+        raise VenueError(f'refused: the data is not a {kind.split("/")[1]} image')
+    return f'data:{kind};base64,' + base64.b64encode(data).decode('ascii')
+
+
+async def fetch_cover_image(session, url):
+    """GET a cover image: (bytes, content type). Redirects are followed only within meetupstatic.com."""
+    import aiohttp
+
+    for _ in range(MAX_REDIRECTS + 1):
+        if not cover_image_url(url):
+            raise VenueError('refused: not a meetupstatic.com URL')
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=20, connect=5), allow_redirects=False,
+                               headers={'User-Agent': USER_AGENT, 'Accept': COVER_ACCEPT}) as response:
+            if response.status in (301, 302, 303, 307, 308) and response.headers.get('Location'):
+                url = urljoin(url, response.headers['Location'])
+                continue
+            if response.status != 200:
+                raise VenueError(f'HTTP {response.status}')
+            content_type = response.headers.get('Content-Type', '')
+            if content_type.split(';', 1)[0].strip().lower() not in IMAGE_TYPES:
+                raise VenueError(f'refused: content type {content_type or "(none)"} is not jpeg, png, gif or webp')
+            length = response.headers.get('Content-Length', '')
+            if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
+                raise VenueError(f'refused: image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB')
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                data.extend(chunk)
+                if len(data) > MAX_IMAGE_BYTES:
+                    raise VenueError(f'refused: image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB')
+            return bytes(data), content_type
+    raise VenueError('too many redirects')
+
+
+async def load_cover(url, *, fetch=None, session=None):
+    """(data URI, '') for a cover image URL, or ('', reason). Never raises: a cover is optional.
+
+    fetch is an async callable url -> (bytes, content type); by default fetch_cover_image with
+    `session` (or a session of its own).
+    """
+    if not cover_image_url(url):
+        return '', 'refused: not a meetupstatic.com URL'
+    owned = None
+    try:
+        if fetch is None:
+            import aiohttp
+
+            if session is None:
+                session = owned = aiohttp.ClientSession()
+            fetch = lambda target: fetch_cover_image(session, target)  # noqa: E731
+        data, content_type = await fetch(url)
+        return image_data_uri(data, content_type), ''
+    except Exception as error:  # A cover must never block creating or updating the event.
+        reason = str(error) if isinstance(error, VenueError) else type(error).__name__
+        LOG.warning('Meetup cover image not used for %s: %s', url, reason)
+        return '', reason
+    finally:
+        if owned is not None:
+            await owned.close()
+
+
+async def cover_fields(item, fields, *, fetch=None, session=None):
+    """Fields for create/edit with the item's cover added when it downloads: (fields, applied URL or None).
+
+    On failure the fields go out without 'image', so the event is still created or updated, and
+    the applied URL is None so the next sync tries again. Record the applied URL with
+    MeetupEventMap.record_cover after Discord accepts the request.
+    """
+    if not item.cover:
+        return dict(fields), None
+    uri, _ = await load_cover(item.cover, fetch=fetch, session=session)
+    if not uri:
+        return dict(fields), None
+    return {**fields, 'image': uri}, item.cover
 
 
 async def fetch_event_page(session, url):
@@ -1290,18 +1527,20 @@ class VenueLookup:
     an async callable url -> bytes; by default pages are fetched with aiohttp.
     """
 
-    def __init__(self, fetch=None, *, ttl=VENUE_TTL, failure_ttl=VENUE_FAILURE_TTL):
+    def __init__(self, fetch=None, *, ttl=VENUE_TTL, failure_ttl=VENUE_FAILURE_TTL, venues=True, images=True):
         self.fetch = fetch
         self.ttl, self.failure_ttl = ttl, failure_ttl
-        self.cache = {}  # url -> (expires, venue, error)
+        self.venues, self.images = venues, images
+        self.cache = {}  # url -> (expires, venue, image, error)
         self.stats = {}
 
     def _wanted(self, event, now):
-        return (not event.error and not event.location and event.url and event.status != 'CANCELLED'
+        needed = (self.venues and not event.location) or self.images
+        return (needed and not event.error and event.url and event.status != 'CANCELLED'
                 and (now is None or event.end > now))
 
     async def apply(self, feed, *, now=None, session=None):
-        """A copy of feed whose events without a LOCATION carry the venue (or venue_error)."""
+        """A copy of feed whose events carry the page's venue (without a LOCATION) and image, or venue_error."""
         now = now.astimezone(timezone.utc) if now else None
         clock = now or datetime.now(timezone.utc)
         wanted = [e for e in feed.events if self._wanted(e, now)]
@@ -1314,7 +1553,7 @@ class VenueLookup:
             for url in sorted(urls):
                 if not meetup_page_url(url):
                     self.stats['refused'] += 1
-                    results[url] = ('', 'refused: not a www.meetup.com URL')
+                    results[url] = ('', '', 'refused: not a www.meetup.com URL')
                     continue
                 cached = self.cache.get(url)
                 if cached and cached[0] > clock:
@@ -1328,26 +1567,29 @@ class VenueLookup:
                         session = owned_session = aiohttp.ClientSession()
                     fetch = lambda target: fetch_event_page(session, target)  # noqa: E731
                 try:
-                    venue, problem = venue_from_page(await fetch(url), url=url), ''
+                    events = _page_events(await fetch(url), url)
+                    venue, image, problem = _venue(events, url), _image(events), ''
                     self.stats['fetched'] += 1
-                    self.cache[url] = (clock + self.ttl, venue, '')
+                    self.cache[url] = (clock + self.ttl, venue, image, '')
                 except Exception as error:  # One bad page must not stop the sync.
                     reason = str(error) if isinstance(error, VenueError) else type(error).__name__
                     LOG.warning('Meetup venue lookup failed for %s: %s', url, reason)
                     self.stats['failed'] += 1
-                    stale = cached[1] if cached else ''
-                    venue = stale
-                    problem = f'fetch failed: {reason}' + ('; using the last venue found' if stale else '')
-                    self.cache[url] = (clock + self.failure_ttl, venue, problem)
-                results[url] = (venue, problem)
+                    venue, image = (cached[1], cached[2]) if cached else ('', '')
+                    problem = f'fetch failed: {reason}' + ('; using the last venue found' if venue else '')
+                    self.cache[url] = (clock + self.failure_ttl, venue, image, problem)
+                results[url] = (venue, image, problem)
         finally:
             if owned_session is not None:
                 await owned_session.close()
         events = []
         for event in feed.events:
             if event.url in results and self._wanted(event, now):
-                venue, error = results[event.url]
-                event = replace(event, venue=venue, venue_error=error)
+                venue, image, error = results[event.url]
+                if self.venues and not event.location:
+                    event = replace(event, venue=venue, venue_error=error)
+                if self.images:
+                    event = replace(event, image=image, image_error=error)
             events.append(event)
         return Feed(name=feed.name, events=events)
 
@@ -1401,8 +1643,41 @@ def render_locations(feed_events, *, tz, now, default_location='', feed_name='')
     return '\n'.join(line.rstrip() for line in lines) + '\n'
 
 
+def _cover_line(item, checks):
+    if item.cover:
+        text = item.cover + (f'  ({item.cover_note})' if item.cover_note else '')
+        if checks is not None:
+            text += f'  [download: {checks.get(item.cover, "not checked")}]'
+        return f'        Cover:    {text}'
+    if item.cover_note:
+        return f'        Cover:    none ({item.cover_note})'
+    return None
+
+
+def cover_summary(plan, feed_events, *, now, enabled=True):
+    upcoming = [e for e in feed_events if not e.error and e.status != 'CANCELLED' and e.end > now]
+    with_image = sum(1 for e in upcoming if e.image)
+    if not enabled:
+        return f'off (meetup_sync_cover_images); {with_image} of {len(upcoming)} upcoming events have a Meetup image'
+    sending = sum(1 for item in plan if item.cover)
+    return f'{with_image} of {len(upcoming)} upcoming events have a Meetup image; {sending} cover(s) would be sent'
+
+
+async def check_covers(urls, *, fetch=None):
+    """Download each cover the way the sync would: {url: 'ok, 123 KB image/jpeg' or the reason it is refused}."""
+    results = {}
+    for url in sorted(set(urls)):
+        uri, problem = await load_cover(url, fetch=fetch)
+        if uri:
+            kind, data = uri[5:].split(';base64,', 1)
+            results[url] = f'ok, {len(base64.b64decode(data)) // 1024} KB {kind}'
+        else:
+            results[url] = problem
+    return results
+
+
 def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=None, default_location='',
-                venues=''):
+                venues='', covers='', cover_checks=None):
     events = {e.uid: e for e in feed_events}
     lines = ['Meetup → Discord scheduled events: sync plan (DRY RUN, nothing was changed)',
              f'Feed:     {source} ({len(feed_events)} events)',
@@ -1410,6 +1685,8 @@ def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=
              f'Now:      {_show(now, tz)}']
     if venues:
         lines.append(f'Venues:   {venues}')
+    if covers:
+        lines.append(f'Covers:   {covers}')
     if settings is not None:
         lines.append(f'Sync:     enabled={str(settings.enabled).lower()}, every {settings.interval_minutes} min, '
                      f'announce channel: {settings.announce_channel_id or "(none)"}')
@@ -1446,6 +1723,9 @@ def render_plan(plan, *, tz, feed_events, existing_count, source, now, settings=
         else:
             when = f'{_when(item.start, None, tz)}: ' if item.start else ''
             lines.append(f'        {when}{item.reason}')
+        cover = _cover_line(item, cover_checks)
+        if cover:
+            lines.append(cover)
         lines.append(f'        UID: {item.uid or "(none)"}')
     counts = {action: sum(1 for item in plan if item.action == action) for action in ACTIONS}
     lines += ['', 'Summary: ' + ', '.join(f'{count} {action.lower()}' for action, count in counts.items())]
@@ -1480,9 +1760,12 @@ def main(argv=None):
     parser.add_argument('--now', help='Pretend the current time is this ISO 8601 timestamp')
     parser.add_argument('--timezone', default=DEFAULT_TIMEZONE, help='Time zone for display (default: %(default)s)')
     parser.add_argument('--venues', metavar='fetch|off|DIR',
-                        help='Look up venues on Meetup event pages: fetch them, off, or read saved pages '
-                             '<DIR>/<event id>.html. Default: fetch for the live feed (unless meetup_fetch_venues '
-                             'is false), off with --ics.')
+                        help='Look up venues and cover images on Meetup event pages: fetch them, off, or read saved '
+                             'pages <DIR>/<event id>.html. Default: fetch for the live feed (unless both '
+                             'meetup_fetch_venues and meetup_sync_cover_images are false), off with --ics.')
+    parser.add_argument('--check-covers', action='store_true',
+                        help='Also download each cover image the plan would send and report its size and type '
+                             '(fetches from meetupstatic.com).')
     args = parser.parse_args(argv)
 
     configuration = {}
@@ -1499,16 +1782,20 @@ def main(argv=None):
         raw, source = asyncio.run(_download(url)), url
     feed = parse_feed(raw)
 
-    venues = args.venues or ('fetch' if settings.fetch_venues and not args.ics else 'off')
+    pages = settings.fetch_venues or settings.cover_images
+    venues = args.venues or ('fetch' if pages and not args.ics else 'off')
     if venues == 'off':
         venue_status = 'not looked up (feed LOCATION, then meetup_default_location)'
     else:
+        options = dict(venues=settings.fetch_venues, images=settings.cover_images)
         if venues == 'fetch':
-            lookup, where = VenueLookup(), 'fetched from www.meetup.com'
+            lookup, where = VenueLookup(**options), 'fetched from www.meetup.com'
         elif Path(venues).is_dir():
-            lookup, where = VenueLookup(saved_pages(venues)), f'saved pages in {venues}'
+            lookup, where = VenueLookup(saved_pages(venues), **options), f'saved pages in {venues}'
         else:
             parser.error(f'--venues: {venues!r} is not fetch, off or a directory')
+        if not settings.fetch_venues:
+            where += ', pages read for cover images only'
         feed = asyncio.run(lookup.apply(feed, now=now))
         venue_status = where + ' (' + ', '.join(f'{count} {key}' for key, count in lookup.stats.items()) + ')'
 
@@ -1516,19 +1803,30 @@ def main(argv=None):
     if args.existing:
         bot_user_id, existing = load_fixture(args.existing)
     bot_user_id = args.bot_user_id or bot_user_id or 0
-    uid_map = {}
+    uid_map, applied_covers = {}, {}
     if args.map_db:
         with closing(sqlite3.connect(f'file:{args.map_db}?mode=ro', uri=True)) as database:
             uid_map = dict(database.execute('SELECT discord_event_id, uid FROM meetup_discord_events '
                                             'WHERE guild_id = ?', (args.guild_id,)).fetchall())
+            try:
+                applied_covers = dict(database.execute('SELECT discord_event_id, image_url FROM meetup_event_covers '
+                                                       'WHERE guild_id = ?', (args.guild_id,)).fetchall())
+            except sqlite3.OperationalError:
+                applied_covers = {}  # A map made before cover images existed.
 
     facebook = load_facebook(args.facebook) if args.facebook else None
 
     plan = plan_sync(feed, existing, bot_user_id=bot_user_id, now=now, uid_map=uid_map,
-                     default_location=settings.default_location, tz=tz)
+                     default_location=settings.default_location, tz=tz, covers=applied_covers,
+                     cover_images=settings.cover_images)
+    covers = cover_summary(plan, feed.events, now=now, enabled=settings.cover_images)
+    if venues == 'off' and settings.cover_images:
+        covers = 'event pages not read, so no cover images'
+    checks = asyncio.run(check_covers(item.cover for item in plan if item.cover)) if args.check_covers else None
     sys.stdout.write(render_plan(plan, tz=tz, feed_events=feed.events, existing_count=len(existing),
                                  source=source, now=now, settings=settings if args.options else None,
-                                 default_location=settings.default_location, venues=venue_status))
+                                 default_location=settings.default_location, venues=venue_status,
+                                 covers=covers, cover_checks=checks))
     sys.stdout.write(render_locations(feed.events, tz=tz, now=now, default_location=settings.default_location,
                                       feed_name=feed.name))
     report = gap_report(plan, feed, existing, bot_user_id=bot_user_id, now=now, tz=tz, facebook=facebook)

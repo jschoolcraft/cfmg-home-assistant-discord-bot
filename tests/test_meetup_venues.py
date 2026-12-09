@@ -142,7 +142,7 @@ class VenueLookupTests(NoNetwork):
     def test_location_fallback_order(self):
         feed = real_feed()
         melco = url_of(feed, MELCO)
-        lookup = VenueLookup(FakeFetch({melco: page('317653188.html')}))
+        lookup = VenueLookup(FakeFetch({melco: page('317653188.html')}), images=False)
         feed.events = [replace(e, location='Room 2') if e.uid == WOODWORKING else e for e in feed.events]
         filled = {e.uid: e for e in apply(lookup, feed).events}
         self.assertNotIn(url_of(feed, WOODWORKING), lookup.fetch.calls)  # Feed LOCATION wins; no fetch.
@@ -308,7 +308,7 @@ class VenueDryRunTests(NoNetwork):
             import json
             with TemporaryDirectory() as folder:
                 options = Path(folder) / 'options.json'
-                options.write_text(json.dumps({'meetup_fetch_venues': False}))
+                options.write_text(json.dumps({'meetup_fetch_venues': False, 'meetup_sync_cover_images': False}))
                 output = io.StringIO()
                 with redirect_stdout(output), mock.patch.object(meetup_events, '_download',
                                                                 return_value=REAL_FEED.read_bytes()):
