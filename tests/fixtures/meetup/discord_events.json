@@ -1,0 +1,60 @@
+{
+  "bot_user_id": "900",
+  "events": [
+    {
+      "id": "1001",
+      "creator_id": "900",
+      "name": "Open House",
+      "description": "Moved from the old date.\n\nMeetup sync ID: event_317519901@meetup.com",
+      "scheduled_start_time": "2026-12-10T22:30:00+00:00",
+      "scheduled_end_time": "2026-12-11T00:30:00+00:00",
+      "entity_type": 3,
+      "entity_metadata": {"location": "https://www.meetup.com/cfmakers/events/317519901/"},
+      "status": 1
+    },
+    {
+      "id": "1002",
+      "creator_id": "900",
+      "name": "Laser Cutter Basics",
+      "description": "Removed from Meetup.\n\nMeetup sync ID: event_399999999@meetup.com",
+      "scheduled_start_time": "2026-12-20T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-20T01:00:00+00:00",
+      "entity_type": 3,
+      "entity_metadata": {"location": "Makerspace"},
+      "status": 1
+    },
+    {
+      "id": "1003",
+      "creator_id": "900",
+      "name": "Last Week's Class",
+      "description": "Meetup sync ID: event_388888888@meetup.com",
+      "scheduled_start_time": "2026-12-02T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-02T01:00:00+00:00",
+      "entity_type": 3,
+      "entity_metadata": {"location": "Makerspace"},
+      "status": 1
+    },
+    {
+      "id": "1004",
+      "creator_id": "555",
+      "name": "Member-run Woodworking Copy",
+      "description": "Posted by a member.\n\nMeetup sync ID: event_317650384@meetup.com",
+      "scheduled_start_time": "2026-12-15T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-15T01:30:00+00:00",
+      "entity_type": 3,
+      "entity_metadata": {"location": "Makerspace"},
+      "status": 1
+    },
+    {
+      "id": "1005",
+      "creator_id": "555",
+      "name": "Board Meeting",
+      "description": "Not from Meetup.",
+      "scheduled_start_time": "2026-12-18T00:00:00+00:00",
+      "scheduled_end_time": "2026-12-18T01:00:00+00:00",
+      "entity_type": 3,
+      "entity_metadata": {"location": "Makerspace"},
+      "status": 1
+    }
+  ]
+}

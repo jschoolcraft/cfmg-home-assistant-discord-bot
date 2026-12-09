@@ -28,6 +28,11 @@ options:
   laser_panel_calibration: ""
   bambu_login_enabled: false
   bambu_totp_setup_key: ""
+  meetup_sync_enabled: false
+  meetup_ical_url: "https://www.meetup.com/cape-fear-makers-guild-meetup-group/events/ical/"
+  meetup_announce_channel_id: ""
+  meetup_sync_interval_minutes: 60
+  meetup_default_location: ""
 schema:
   discord_token: password
   guild_id: str
@@ -51,4 +56,9 @@ schema:
   laser_panel_calibration: str?
   bambu_login_enabled: bool
   bambu_totp_setup_key: password?
+  meetup_sync_enabled: bool
+  meetup_ical_url: str?
+  meetup_announce_channel_id: str?
+  meetup_sync_interval_minutes: int(15,1440)
+  meetup_default_location: str?
 

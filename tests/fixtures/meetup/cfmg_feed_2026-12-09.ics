@@ -1,0 +1,229 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Meetup//Meetup Calendar 1.0//EN
+CALSCALE:GREGORIAN
+METHOD:PUBLISH
+NAME:Cape Fear Makers Guild Meetup Group
+X-WR-CALNAME:Cape Fear Makers Guild Meetup Group
+BEGIN:VTIMEZONE
+TZID:America/New_York
+TZURL:http://tzurl.org/zoneinfo-outlook/America/New_York
+X-LIC-LOCATION:America/New_York
+BEGIN:DAYLIGHT
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0400
+TZNAME:EDT
+DTSTART:19700308T020000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:-0400
+TZOFFSETTO:-0500
+TZNAME:EST
+DTSTART:19701101T020000
+RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:event_317653188@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261209T190000
+DTEND;TZID=America/New_York:20261209T200000
+SUMMARY:Using the Melco Embroidery Machine
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ for Non-Members**\n\nLean the secrets of coaxing this industrial workhorse
+  from 1993 to do your embroidery bidding. Oton will show us how to set it 
+ up\, use it\, create custom embroidery patterns\, use 3.5" floppies\, trou
+ bleshoot and more. It's a pretty cool tool and worth learning.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317653188/
+STATUS:CONFIRMED
+CREATED:20261201T021149Z
+LAST-MODIFIED:20261201T021149Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_317519901@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261210T183000
+DTEND;TZID=America/New_York:20261210T203000
+SUMMARY:Open House
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free and Open to the Pu
+ blic**\n\nCome visit Wilmington's non-profit\, community Makerspace\, Meet
+  some members and see what we're making.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317519901/
+STATUS:CONFIRMED
+CREATED:20261120T233758Z
+LAST-MODIFIED:20261120T233758Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_317650384@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261214T190000
+DTEND;TZID=America/New_York:20261214T203000
+SUMMARY:Woodworking Workshop
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ suggested donation for Non-Members**\n\nEvery other Monday\, Johnathan Hen
+ derson will be tackling a different aspect of woodworking and be available
+  to answer questions and help people with their projects.\n\n**This week:*
+ *\n\nUnderstanding wood and planning a project.\n\nFeaturing: Solid wood v
+ s plywood\, grain\, seasonal movement\, defects\, actual lumber dimensions
+ \, and cut lists.\n\nChoose material and lay out parts for a small tote or
+  toolbox.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317650384/
+STATUS:CONFIRMED
+CREATED:20261130T215131Z
+LAST-MODIFIED:20261130T215131Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_316027438@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261215T190000
+DTEND;TZID=America/New_York:20261215T200000
+SUMMARY:Using the Fiber Laser 
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ for Non-Members**\n\nJoin us for a talk on how to use two of our most acce
+ ssible and versatile tools - the **fiber laser** and **vinyl cutter**. Whe
+ ther you're a maker\, artist\, or entrepreneur\, this session will show yo
+ u how to turn your designs into reality with professional-grade results.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/316027438/
+STATUS:CONFIRMED
+CREATED:20260808T011646Z
+LAST-MODIFIED:20260808T011646Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_316025060@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261216T190000
+DTEND;TZID=America/New_York:20261216T210000
+SUMMARY:Silversmith Workshop - Intro to Simple Bands
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**$40 for Members / $60 f
+ or Non-Members**\n\n**\\*\\*Preregistration is required [here](https://www
+ .capefearmakersguild.org/event-details/silversmith-workshop-intro-to-simpl
+ e-bands-5).\\*\\***\n\nDue to popularity of this workshop\, we are offerin
+ g it again!\n\nThe workshop covers the characteristics of different metals
+ \, safety\, tools\, and beginner techniques.\n\nAll attendees will create 
+ their very own piece to keep\, while learning basics such as calculating b
+ and shank lengths\, forming ring bands\, using a handheld torch for single
+  point soldering to make stacker rings\, etc.\n\nhttps://www.capefearmaker
+ sguild.org/event-sign-up
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/316025060/
+STATUS:CONFIRMED
+CREATED:20260807T231034Z
+LAST-MODIFIED:20260807T231034Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_317650669@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20261228T190000
+DTEND;TZID=America/New_York:20261228T203000
+SUMMARY:Woodworking Workshop
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ suggested donation for Non-Members**\n\nEvery other Monday\, Johnathan Hen
+ derson will be tackling a different aspect of woodworking and be available
+  to answer questions and help people with their projects.\n\n**This week:*
+ *\n\nCutting and drilling accurately.\n\nFeaturing: Supervised saw and dri
+ ll training\, repeatable lengths\, pilot holes\, countersinking\, and avoi
+ ding tear-out.\nAttendees working on the toolbox project will cut and dril
+ l toolbox parts.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317650669/
+STATUS:CONFIRMED
+CREATED:20261130T221444Z
+LAST-MODIFIED:20261130T221444Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_317525491@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20270104T190000
+DTEND;TZID=America/New_York:20270104T210000
+SUMMARY:Beginning Metalsmithing 1 - Cigar Ring
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**$10 for Members / $30 f
+ or Non-Members**\n\n**\\*\\*Preregistration is required.\\*\\***\n\nDesign
+  and make a “cigar” style open band ring from copper sheet using a jew
+ eler's saw and piercing techniques.\n\nThis is the first of a 4-part Metal
+ smithing series by our local artist\, Sara Westermark. Each workshop is in
+ dependent - come to any or all.\n\nhttps://www.capefearmakersguild.org/eve
+ nt-sign-up
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317525491/
+STATUS:CONFIRMED
+CREATED:20261121T132458Z
+LAST-MODIFIED:20261121T132458Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_316796979@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20270105T190000
+DTEND;TZID=America/New_York:20270105T200000
+SUMMARY:Get Your Digital Life Together 
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ suggested donation for Non-Members**\n\nSecurity\, Privacy & Organization 
+ for Normal People\n\nFeeling overwhelmed by passwords\, privacy settings\,
+  scattered files\, and digital clutter? **“Get Your Digital Life Togethe
+ r”** is a practical\, jargon-free talk on simple ways to improve your on
+ line security\, protect your privacy\, organize your digital life\, and ma
+ ke your technology work better for you. No tech expertise required—just 
+ useful habits and tools for normal peopl
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/316796979/
+STATUS:CONFIRMED
+CREATED:20261001T142407Z
+LAST-MODIFIED:20261001T142407Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_dsbrztykccbjb@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20270106T190000
+DTEND;TZID=America/New_York:20270106T210000
+SUMMARY:Wilmington Input Output Meetup Group
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free and Open to the Pu
+ blic**\n\nTechnologists\, designers\, developers\, programmers\, students\
+ , IT professionals\, hackers\, game developers\, robotic experts\, archite
+ cts\, data scientists\, devops\, quality assurance\, nerds\, geeks\, enthu
+ siasts\, hobbyists\, cybersecurity experts\, X Wing fighters\, IT admins\,
+  and anyone else interested in technology.\n\nVisit [https://wilmingtonio.
+ org/](https://wilmingtonio.org/) for a complete listing of Wilmington Inpu
+ t Output events
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/dsbrztykccbjb/
+STATUS:CONFIRMED
+CREATED:20260808T140240Z
+LAST-MODIFIED:20260808T140240Z
+CLASS:PUBLIC
+END:VEVENT
+BEGIN:VEVENT
+UID:event_317650693@meetup.com
+SEQUENCE:1
+DTSTAMP:20261209T133632Z
+DTSTART;TZID=America/New_York:20270111T190000
+DTEND;TZID=America/New_York:20270111T203000
+SUMMARY:Woodworking Workshop
+DESCRIPTION:Cape Fear Makers Guild Meetup Group\n**Free for Members / $20 
+ suggested donation for Non-Members**\n\nEvery other Monday\, Johnathan Hen
+ derson will be tackling a different aspect of woodworking and be available
+  to answer questions and help people with their projects.\n\n**This week:*
+ *\n\nJoining and assembling wood.\n\nFeaturing: Butt joints\, screws\, dow
+ els or rabbets\, glue\, clamps\, and checking for square\n\nAttendees work
+ ing on the toolbox project will assemble the toolbox using one chosen cons
+ truction method.
+URL;VALUE=URI:https://www.meetup.com/cfmakers/events/317650693/
+STATUS:CONFIRMED
+CREATED:20261130T221625Z
+LAST-MODIFIED:20261130T221625Z
+CLASS:PUBLIC
+END:VEVENT
+X-ORIGINAL-URL:https://www.meetup.com/cfmakers/events/ical/
+X-WR-CALNAME:Cape Fear Makers Guild Meetup Group
+END:VCALENDAR
