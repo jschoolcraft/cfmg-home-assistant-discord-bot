@@ -31,7 +31,7 @@ These app options are in `config.yaml`. The sync is off by default.
 | `meetup_ical_url` | the CFMG group feed | Public iCal URL. Must be `https`. |
 | `meetup_announce_channel_id` | blank | Optional text channel for announcing newly created events. |
 | `meetup_sync_interval_minutes` | `60` | Time between syncs, from 15 to 1440 minutes. |
-| `meetup_default_location` | blank | Location for events without a `LOCATION`, such as the space's street address. Leave it blank to use the Meetup link. |
+| `meetup_default_location` | Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC | Location for events without a `LOCATION` (the Meetup feed currently has none; the address is on each event page). Set it to blank to use the Meetup link instead. |
 
 `meetup_settings(configuration)` validates these options.
 

@@ -32,7 +32,7 @@ options:
   meetup_ical_url: "https://www.meetup.com/cape-fear-makers-guild-meetup-group/events/ical/"
   meetup_announce_channel_id: ""
   meetup_sync_interval_minutes: 60
-  meetup_default_location: ""
+  meetup_default_location: "Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC"
 schema:
   discord_token: password
   guild_id: str

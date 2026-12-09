@@ -264,6 +264,8 @@ class StorageAndSettingsTests(unittest.TestCase):
         self.assertIn('cape-fear-makers-guild', settings.ical_url)
         self.assertIsNone(settings.announce_channel_id)
         self.assertEqual(settings.interval_minutes, 60)
+        self.assertEqual(settings.default_location, 'Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC')
+        self.assertEqual(meetup_settings({'meetup_default_location': ''}).default_location, '')
         configured = meetup_settings({'meetup_sync_enabled': True, 'meetup_announce_channel_id': '123',
                                       'meetup_sync_interval_minutes': 30})
         self.assertEqual((configured.enabled, configured.announce_channel_id, configured.interval_minutes),

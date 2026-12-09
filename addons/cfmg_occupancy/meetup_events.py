@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 DEFAULT_ICAL_URL = 'https://www.meetup.com/cape-fear-makers-guild-meetup-group/events/ical/'
 DEFAULT_TIMEZONE = 'America/New_York'
 DEFAULT_INTERVAL_MINUTES = 60
+DEFAULT_LOCATION = 'Cape Fear Makers Guild, 808 S 17th Street, Wilmington, NC'
 MAX_FEED_BYTES = 1024 * 1024
 MAX_NAME = 100
 MAX_DESCRIPTION = 1000
@@ -484,7 +485,9 @@ def meetup_settings(configuration):
     interval = configuration.get('meetup_sync_interval_minutes', DEFAULT_INTERVAL_MINUTES)
     if type(interval) is not int or not 15 <= interval <= 1440:
         raise ValueError('meetup_sync_interval_minutes must be a whole number from 15 to 1440.')
-    location = configuration.get('meetup_default_location') or ''
+    location = configuration.get('meetup_default_location', DEFAULT_LOCATION)
+    if location is None:
+        location = ''
     if not isinstance(location, str):
         raise ValueError('meetup_default_location must be text.')
     return MeetupSettings(enabled=configuration.get('meetup_sync_enabled') is True, ical_url=url.strip(),
